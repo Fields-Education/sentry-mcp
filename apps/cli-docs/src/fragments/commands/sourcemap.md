@@ -7,9 +7,12 @@
 Existing debug IDs from JavaScript comments or sourcemaps are preserved. If a
 bundler emits an ID without Sentry's runtime registration snippet, `inject`
 adds the snippet and adjusts the sourcemap mappings. Bundles that already
-register their ID are left unchanged. `sourcemap upload` applies the same
-injection by default, unless `--no-rewrite` is passed. With `--no-rewrite`,
-files upload unchanged, along with any debug IDs they already carry.
+register their ID are left unchanged. A bundle that registers an ID at runtime
+but has no comment and no sourcemap ID keeps that ID, and `inject` writes it to
+the comment and the sourcemap. `sourcemap upload` applies the same injection by
+default, unless `--no-rewrite` is passed. With `--no-rewrite`, files upload
+unchanged, along with any debug IDs they already carry, including one they only
+register at runtime.
 Binary bundles with an existing debug ID in their sourcemap are left unchanged.
 
 ## Resolving sourcemap linkage
@@ -38,7 +41,8 @@ common cause is a bundler that isn't emitting `.map` files:
 
 For CI steps that may run against legitimately-empty directories (e.g.,
 library-only repos, conditional release skips), pass `--allow-empty` to
-suppress the error.
+suppress the error. With `--allow-empty`, `sourcemap upload` also skips a
+directory that does not exist and names it in the output.
 
 Sentry processes an upload after it accepts it, and processing can still
 fail. In CI, `sentry sourcemap upload` waits up to five minutes for

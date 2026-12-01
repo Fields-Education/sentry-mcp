@@ -6,6 +6,7 @@
  * env vars, config defaults) — no slash-separated arg parsing needed.
  */
 
+import { readFile, stat } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import {
   dirname as posixDirname,
@@ -42,6 +43,10 @@ import {
   readExistingDebugIds,
   resolveUploadTarget,
 } from "../../lib/sourcemap/inject.js";
+import {
+  type SourcesStrip,
+  stripSourcemapSources,
+} from "../../lib/sourcemap/strip-sources.js";
 import { sentry } from "../../lib/app-identity.js";
 
 /** Result type for the upload command. */
@@ -79,6 +84,16 @@ function formatUploadResult(data: UploadCommandResult): string {
 }
 
 const usageHint = () => sentry`sourcemap upload <directory>`;
+
+/** Whether `path` does not exist. Other stat failures (e.g. EACCES) are not "missing". */
+async function isMissingPath(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
 
 /**
  * Parse `--wait[=seconds]` into a wait limit in seconds.
@@ -127,15 +142,24 @@ function computeCommonPrefix(paths: string[]): string {
   return first.slice(0, common);
 }
 
+/** The file-path strips for one upload, each prefix ending in `/`. */
+type PathStrip = {
+  /** `--strip-prefix` values; the first one a path starts with is removed. */
+  prefixes: string[];
+  /** Common prefix (`--strip-common-prefix`) removed after them, or `""`. */
+  common: string;
+};
+
 /**
- * Strip a prefix from a file path. If the path doesn't start with
- * the prefix, returns it unchanged.
+ * Strip a file path: the first matching explicit prefix, then the common
+ * prefix. A prefix the path doesn't start with leaves it unchanged.
  */
-function stripPrefix(path: string, prefix: string): string {
-  if (prefix && path.startsWith(prefix)) {
-    return path.slice(prefix.length);
-  }
-  return path;
+function stripPath(path: string, strip: PathStrip): string {
+  const prefix = strip.prefixes.find((p) => path.startsWith(p));
+  const rest = prefix ? path.slice(prefix.length) : path;
+  return strip.common && rest.startsWith(strip.common)
+    ? rest.slice(strip.common.length)
+    : rest;
 }
 
 /** Context shared across artifact-file construction for one upload. */
@@ -144,16 +168,18 @@ type ArtifactContext = {
   resolvedDir: string;
   /** URL prefix applied to every artifact URL (e.g. `"~/"`). */
   urlPrefix: string;
-  /** Directory prefix to strip from relative paths (may be empty). */
-  pathPrefixToStrip: string;
+  /** Directory prefixes to strip from relative paths. */
+  pathStrip: PathStrip;
   /** True when `--no-rewrite` is set (upload as-is, keeping existing debug IDs). */
   noRewrite: boolean;
 };
 
 /** Compute a JS file's URL-space relative path (post-strip, forward slashes). */
 function jsRelativePath(jsPath: string, ctx: ArtifactContext): string {
-  const rel = relative(ctx.resolvedDir, jsPath).replaceAll("\\", "/");
-  return ctx.pathPrefixToStrip ? stripPrefix(rel, ctx.pathPrefixToStrip) : rel;
+  return stripPath(
+    relative(ctx.resolvedDir, jsPath).replaceAll("\\", "/"),
+    ctx.pathStrip,
+  );
 }
 
 /**
@@ -206,13 +232,10 @@ function buildArtifactPair(
   }
 
   // External map on disk.
-  let mapRelative = relative(ctx.resolvedDir, map.mapPath).replaceAll(
-    "\\",
-    "/",
+  const mapRelative = stripPath(
+    relative(ctx.resolvedDir, map.mapPath).replaceAll("\\", "/"),
+    ctx.pathStrip,
   );
-  if (ctx.pathPrefixToStrip) {
-    mapRelative = stripPrefix(mapRelative, ctx.pathPrefixToStrip);
-  }
   return [
     {
       path: jsPath,
@@ -232,6 +255,29 @@ function buildArtifactPair(
   ];
 }
 
+/**
+ * Strip a prefix from the `sources` inside every uploaded sourcemap, in the
+ * uploaded copy only (the map on disk is left as it is). Sets `content` on
+ * each `source_map` artifact whose sources changed.
+ */
+async function stripUploadedSources(
+  files: ArtifactFile[],
+  strip: SourcesStrip,
+): Promise<void> {
+  for (const file of files) {
+    if (file.type !== "source_map") {
+      continue;
+    }
+    const json = file.content
+      ? file.content.toString("utf-8")
+      : await readFile(file.path, "utf-8");
+    const stripped = stripSourcemapSources(json, strip);
+    if (stripped !== undefined) {
+      file.content = Buffer.from(stripped);
+    }
+  }
+}
+
 export const uploadCommand = buildCommand({
   docs: {
     brief: "Upload sourcemaps to Sentry",
@@ -243,7 +289,7 @@ export const uploadCommand = buildCommand({
       "Exits with an error if zero JS + sourcemap pairs are discovered " +
       "(typical cause: bundler not emitting .map files). Pass " +
       "--allow-empty to suppress this check for directories that may " +
-      "legitimately be empty.\n\n" +
+      "legitimately be empty or missing.\n\n" +
       "In CI, the command waits up to five minutes for Sentry to finish " +
       "processing the upload and exits with an error if processing fails. " +
       "Elsewhere it exits once Sentry accepts the upload. Pass --wait or " +
@@ -349,13 +395,17 @@ export const uploadCommand = buildCommand({
       "strip-prefix": {
         kind: "parsed",
         parse: parseText,
-        brief: "Strip a prefix from uploaded file paths (e.g. 'build/')",
+        variadic: true,
+        brief:
+          "Strip a prefix from uploaded file paths and from the sources " +
+          "paths inside sourcemaps (e.g. 'build/'; repeatable, first match wins)",
         optional: true,
       },
       "strip-common-prefix": {
         kind: "boolean",
         brief:
-          "Automatically strip the longest common path prefix from all files",
+          "Automatically strip the longest common path prefix from all " +
+          "files, and each sourcemap's common sources directory",
         optional: true,
         default: false,
       },
@@ -368,8 +418,9 @@ export const uploadCommand = buildCommand({
       "allow-empty": {
         kind: "boolean",
         brief:
-          "Exit successfully when no JS + sourcemap pairs are found " +
-          "(default: error out to catch silent build misconfigurations)",
+          "Exit successfully when no JS + sourcemap pairs are found or " +
+          "the directory does not exist (default: error out to catch " +
+          "silent build misconfigurations)",
         optional: true,
         default: false,
       },
@@ -400,7 +451,7 @@ export const uploadCommand = buildCommand({
       ext?: string;
       ignore?: string;
       "ignore-file"?: string;
-      "strip-prefix"?: string;
+      "strip-prefix"?: string[];
       "strip-common-prefix"?: boolean;
       "no-rewrite"?: boolean;
       "allow-empty"?: boolean;
@@ -434,7 +485,13 @@ export const uploadCommand = buildCommand({
     // don't write debug IDs when the upload won't proceed (empty dir,
     // typoed path, missing credentials).
     const target = await resolveUploadTarget(dir);
-    await assertDirectoryReadable(target.dir);
+    // --allow-empty treats a missing directory like an empty one, so callers
+    // that upload several build outputs one at a time (the bundler plugins)
+    // can skip an output this build didn't produce.
+    const missing = flags["allow-empty"] && (await isMissingPath(target.dir));
+    if (!missing) {
+      await assertDirectoryReadable(target.dir);
+    }
 
     const extensions = flags.ext?.split(",").map((e) => e.trim());
     const extSet = extensions
@@ -449,12 +506,14 @@ export const uploadCommand = buildCommand({
       flags["ignore-file"],
     );
 
-    const pairs = await discoverFilePairs(
-      target.dir,
-      extSet,
-      ignoreMatcher,
-      target.include,
-    );
+    const pairs = missing
+      ? []
+      : await discoverFilePairs(
+          target.dir,
+          extSet,
+          ignoreMatcher,
+          target.include,
+        );
 
     if (pairs.length === 0) {
       if (!flags["allow-empty"]) {
@@ -473,17 +532,11 @@ export const uploadCommand = buildCommand({
         filesUploaded: 0,
       });
       return {
-        hint:
-          "No JS + sourcemap pairs found in the target directory. " +
-          "If this is unexpected, check your bundler emits .map files.",
+        hint: missing
+          ? `Directory '${target.dir}' does not exist, so nothing was uploaded from it.`
+          : "No JS + sourcemap pairs found in the target directory. " +
+            "If this is unexpected, check your bundler emits .map files.",
       };
-    }
-
-    // Validate mutually exclusive flags before any file mutation
-    if (flags["strip-prefix"] && flags["strip-common-prefix"]) {
-      throw new ValidationError(
-        "--strip-prefix and --strip-common-prefix are mutually exclusive",
-      );
     }
 
     const resolved = await resolveOrgAndProject({
@@ -507,33 +560,46 @@ export const uploadCommand = buildCommand({
 
     // Build artifact file list with paths relative to the upload directory
     const resolvedDir = resolve(target.dir);
-    // Normalize --strip-prefix to end with "/" so it strips at directory
-    // boundaries. Without this, "build" would strip from "build/app.js"
-    // leaving "/app.js" instead of "app.js".
-    let pathPrefixToStrip = flags["strip-prefix"] ?? "";
-    if (pathPrefixToStrip && !pathPrefixToStrip.endsWith("/")) {
-      pathPrefixToStrip = `${pathPrefixToStrip}/`;
-    }
+    // Normalize each --strip-prefix to end with "/" so it strips at
+    // directory boundaries. Without this, "build" would strip from
+    // "build/app.js" leaving "/app.js" instead of "app.js".
+    const prefixes = (flags["strip-prefix"] ?? [])
+      .filter(Boolean)
+      .map((p) => (p.endsWith("/") ? p : `${p}/`));
+    const pathStrip: PathStrip = { prefixes, common: "" };
     if (flags["strip-common-prefix"]) {
+      // The common prefix of the paths left after the explicit prefixes.
       // Only the JS path participates for inline maps (no standalone .map file).
-      const allRelative = results.flatMap((r) => {
-        const rels = [relative(resolvedDir, r.jsPath).replaceAll("\\", "/")];
-        if (r.mapPath) {
-          rels.push(relative(resolvedDir, r.mapPath).replaceAll("\\", "/"));
-        }
-        return rels;
-      });
-      pathPrefixToStrip = computeCommonPrefix(allRelative);
+      const allRelative = results.flatMap((r) =>
+        [r.jsPath, r.mapPath]
+          .filter((path): path is string => path !== undefined)
+          .map((path) =>
+            stripPath(
+              relative(resolvedDir, path).replaceAll("\\", "/"),
+              pathStrip,
+            ),
+          ),
+      );
+      pathStrip.common = computeCommonPrefix(allRelative);
     }
 
     const artifactFiles: ArtifactFile[] = results.flatMap((result) =>
       buildArtifactPair(result, {
         resolvedDir,
         urlPrefix,
-        pathPrefixToStrip,
+        pathStrip,
         noRewrite: flags["no-rewrite"] ?? false,
       }),
     );
+
+    // As in sentry-cli, the strip flags also rewrite each map's `sources`.
+    // Only the uploaded copy changes, so this applies with --no-rewrite too.
+    if (prefixes.length > 0 || flags["strip-common-prefix"]) {
+      await stripUploadedSources(artifactFiles, {
+        prefixes,
+        common: flags["strip-common-prefix"] ?? false,
+      });
+    }
 
     await uploadSourcemaps({
       org,

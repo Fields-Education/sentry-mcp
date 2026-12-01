@@ -24,6 +24,8 @@ describe("getSentryCliCommand", () => {
       "upload",
       "--release=release with spaces",
       "--no-rewrite",
+      "--strip-prefix",
+      "..",
       outDir,
     ]);
   });
@@ -39,18 +41,31 @@ describe("getSentryCliCommand", () => {
       "upload",
       "--release=release with spaces",
       "--no-rewrite",
+      "--strip-prefix",
+      "..",
       outDir,
     ]);
   });
 
   it("reads the org and project from .sentryclirc instead of flags", () => {
     expect(getSentryCliCommand("dist")).toBe(
-      '_SENTRY_RELEASE=$(sentry release propose-version | head -n 1) && sentry release create "$_SENTRY_RELEASE" && sentry sourcemap upload --release="$_SENTRY_RELEASE" --no-rewrite \'dist\'',
+      '_SENTRY_RELEASE=$(sentry release propose-version) && sentry release create "$_SENTRY_RELEASE" && sentry sourcemap upload --release="$_SENTRY_RELEASE" --no-rewrite --strip-prefix .. \'dist\'',
     );
   });
 });
 
 describe("safeInsertArgsToWranglerDeployCommand", () => {
+  it("adds the args to the deploy command, not to earlier text that matches it", () => {
+    const result = safeInsertArgsToWranglerDeployCommand(
+      "echo Running wrangler deploy && wrangler deploy",
+      "dist",
+    );
+
+    expect(result).toMatch(
+      /^echo Running wrangler deploy && wrangler deploy --outdir 'dist' --upload-source-maps --var SENTRY_RELEASE:/,
+    );
+  });
+
   it("correctly inserts args into default command", () => {
     const newCommand = safeInsertArgsToWranglerDeployCommand(
       "wrangler deploy",
@@ -58,7 +73,7 @@ describe("safeInsertArgsToWranglerDeployCommand", () => {
     );
 
     expect(newCommand).toBe(
-      "wrangler deploy --outdir 'dist' --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version | head -n 1)",
+      "wrangler deploy --outdir 'dist' --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version)",
     );
   });
 
@@ -73,7 +88,7 @@ describe("safeInsertArgsToWranglerDeployCommand", () => {
     );
 
     expect(newCommand).toBe(
-      `wrangler deploy ${arg} --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version | head -n 1)`,
+      `wrangler deploy ${arg} --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version)`,
     );
   });
 
@@ -90,7 +105,7 @@ describe("safeInsertArgsToWranglerDeployCommand", () => {
     );
 
     expect(newCommand).toBe(
-      `wrangler deploy ${arg} --outdir 'dist' --var SENTRY_RELEASE:$(sentry release propose-version | head -n 1)`,
+      `wrangler deploy ${arg} --outdir 'dist' --var SENTRY_RELEASE:$(sentry release propose-version)`,
     );
   });
 
@@ -101,7 +116,7 @@ describe("safeInsertArgsToWranglerDeployCommand", () => {
     );
 
     expect(newCommand).toBe(
-      "precheck && wrangler  deploy --outdir dist --upload-source-maps --var SOMEVAR:someValue  --var SENTRY_RELEASE:$(sentry release propose-version | head -n 1) && postcheck",
+      "precheck && wrangler  deploy --outdir dist --upload-source-maps --var SOMEVAR:someValue  --var SENTRY_RELEASE:$(sentry release propose-version) && postcheck",
     );
   });
 
@@ -112,7 +127,7 @@ describe("safeInsertArgsToWranglerDeployCommand", () => {
     );
 
     expect(newCommand).toBe(
-      "wrangler whoami && wrangler deploy --outdir dist --upload-source-maps --var SOMEVAR:someValue  --var SENTRY_RELEASE:$(sentry release propose-version | head -n 1) && wrangler someothercommand",
+      "wrangler whoami && wrangler deploy --outdir dist --upload-source-maps --var SOMEVAR:someValue  --var SENTRY_RELEASE:$(sentry release propose-version) && wrangler someothercommand",
     );
   });
 
@@ -123,7 +138,7 @@ describe("safeInsertArgsToWranglerDeployCommand", () => {
     );
 
     expect(newCommand).toBe(
-      "wrangler --version --env production deploy --outdir someplace --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version | head -n 1)",
+      "wrangler --version --env production deploy --outdir someplace --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version)",
     );
   });
 
@@ -134,8 +149,32 @@ describe("safeInsertArgsToWranglerDeployCommand", () => {
     );
 
     expect(newCommand).toBe(
-      "notwrangler --version deploy && wrangler --version --env whoami && wrangler --version --env production deploy --outdir someplace --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version | head -n 1)",
+      "notwrangler --version deploy && wrangler --version --env whoami && wrangler --version --env production deploy --outdir someplace --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version)",
     );
+  });
+
+  it("leaves a deploy command that already has every arg unchanged on a rerun", () => {
+    const once = safeInsertArgsToWranglerDeployCommand(
+      "wrangler deploy && echo done",
+      "dist",
+    );
+
+    expect(once).toBeDefined();
+    expect(safeInsertArgsToWranglerDeployCommand(once ?? "", "dist")).toBe(
+      once,
+    );
+  });
+
+  it.each([
+    "--var=SENTRY_RELEASE:1.0.0",
+    "--var SENTRY_RELEASE=1.0.0",
+    "--var=SENTRY_RELEASE=1.0.0",
+    `--var "SENTRY_RELEASE:1.0.0"`,
+    "--var 'SENTRY_RELEASE=1.0.0'",
+  ])("keeps an existing %s arg", (arg) => {
+    expect(
+      safeInsertArgsToWranglerDeployCommand(`wrangler deploy ${arg}`, "dist"),
+    ).toBe(`wrangler deploy ${arg} --outdir 'dist' --upload-source-maps`);
   });
 
   it.each([
@@ -201,6 +240,47 @@ describe("findOutDir", () => {
 });
 
 describe("getWranglerDeployCommand", () => {
+  it.each([
+    "npx wrangler deploy",
+    "pnpm wrangler deploy",
+    "yarn wrangler deploy",
+    "bunx wrangler deploy",
+  ])("finds wrangler deploy run through a runner: %s", (command) => {
+    expect(getWranglerDeployCommand(`tsc && ${command}`)?.trim()).toBe(command);
+    expect(safeInsertArgsToWranglerDeployCommand(command, "dist")).toBe(
+      `${command} --outdir 'dist' --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version)`,
+    );
+  });
+
+  it.each([
+    "wrangler pages deploy ./public",
+    "npx wrangler pages deploy",
+    "yarn wrangler versions deploy",
+    "pnpm exec wrangler deploy",
+    "pnpm dlx wrangler deploy",
+    "bun x wrangler deploy",
+    "npx -y wrangler deploy",
+    "npx wrangler@3 deploy",
+    "npx -p wrangler wrangler deploy",
+    "pnpm -C wrangler deploy",
+    "pnpm --filter wrangler deploy",
+    "pnpm -w wrangler deploy",
+    "yarn --cwd wrangler deploy",
+    "yarn -p wrangler deploy",
+    "cross-env NODE_ENV=production wrangler deploy",
+    "cross-env NODE_ENV=production yarn --cwd wrangler deploy",
+    "FOO=1 wrangler deploy",
+  ])("leaves %s to the manual instructions", (command) => {
+    expect(getWranglerDeployCommand(command)).toBeUndefined();
+    expect(
+      safeInsertArgsToWranglerDeployCommand(command, "dist"),
+    ).toBeUndefined();
+  });
+
+  it("ignores commands that only mention wrangler deploy", () => {
+    expect(getWranglerDeployCommand("echo wrangler deploy")).toBeUndefined();
+  });
+
   it("returns the deploy command", () => {
     const deployCommand = getWranglerDeployCommand(
       "wrangler deploy --outdir someplace",
@@ -209,16 +289,13 @@ describe("getWranglerDeployCommand", () => {
     expect(deployCommand).toBe("wrangler deploy --outdir someplace");
   });
 
-  it("keeps the release version pipe inside the deploy command", () => {
-    const deployCommand = safeInsertArgsToWranglerDeployCommand(
-      "wrangler deploy && postcheck",
-      "dist",
+  it("keeps a pipe inside a command substitution in the deploy command", () => {
+    const deployCommand = getWranglerDeployCommand(
+      "wrangler deploy --var VERSION:$(git rev-parse HEAD | cut -c1-7) && postcheck",
     );
 
-    const rerunDeployCommand = getWranglerDeployCommand(deployCommand ?? "");
-
-    expect(rerunDeployCommand?.replace(/\s+/g, " ").trim()).toBe(
-      "wrangler deploy --outdir 'dist' --upload-source-maps --var SENTRY_RELEASE:$(sentry release propose-version | head -n 1)",
+    expect(deployCommand?.trim()).toBe(
+      "wrangler deploy --var VERSION:$(git rev-parse HEAD | cut -c1-7)",
     );
   });
 
@@ -249,19 +326,26 @@ describe("getWranglerDeployCommand", () => {
 
 // Print the release and upload arguments instead of running the Sentry CLI.
 // The `sentry` shell function shadows any `sentry` binary on PATH, so the
-// script never reaches Sentry. `propose-version` prints a hint after the
-// version, as `sentry` does when its output is piped. Command substitution
-// payloads use printf so a quoting regression has no filesystem side effects.
+// script never reaches Sentry. `propose-version` prints the version on
+// stdout and its hint on stderr, as `sentry` does when its output is piped.
+// Command substitution payloads use printf so a quoting regression has no
+// filesystem side effects.
 function runSentryCliCommand(command: string): string[] {
   const script = `
 sentry() {
   case "$1 $2" in
-    'release propose-version') printf '%s\\n' 'release with spaces' 'Detected from git HEAD' ;;
+    'release propose-version')
+      printf '%s\\n' 'release with spaces'
+      printf '%s\\n' 'Detected from git HEAD' >&2
+      ;;
     'release create' | 'sourcemap upload') printf '%s\\n' "$@" ;;
   esac
 }
 ${command}`;
-  return execFileSync("/bin/bash", ["-c", script], { encoding: "utf8" })
+  return execFileSync("/bin/bash", ["-c", script], {
+    encoding: "utf8",
+    stdio: "pipe",
+  })
     .trimEnd()
     .split("\n");
 }

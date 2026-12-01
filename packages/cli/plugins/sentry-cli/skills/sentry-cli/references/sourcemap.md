@@ -61,10 +61,10 @@ Upload sourcemaps to Sentry
 - `--ext <value> - Comma-separated file extensions to process (default: .js,.cjs,.mjs)`
 - `--ignore <value> - Comma-separated glob patterns to exclude (gitignore-style)`
 - `--ignore-file <value> - Path to a file with gitignore-style patterns to exclude`
-- `--strip-prefix <value> - Strip a prefix from uploaded file paths (e.g. 'build/')`
-- `--strip-common-prefix - Automatically strip the longest common path prefix from all files`
+- `--strip-prefix <value>... - Strip a prefix from uploaded file paths and from the sources paths inside sourcemaps (e.g. 'build/'; repeatable, first match wins)`
+- `--strip-common-prefix - Automatically strip the longest common path prefix from all files, and each sourcemap's common sources directory`
 - `--no-rewrite - Upload files as-is without injecting debug IDs`
-- `--allow-empty - Exit successfully when no JS + sourcemap pairs are found (default: error out to catch silent build misconfigurations)`
+- `--allow-empty - Exit successfully when no JS + sourcemap pairs are found or the directory does not exist (default: error out to catch silent build misconfigurations)`
 - `--wait[=<value>] - Wait for the server to fully process the uploaded files, up to the given seconds (default: 300, 0 = no limit; on in CI)`
 - `--no-wait - Exit once Sentry accepts the upload, even in CI`
 
