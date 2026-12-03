@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,13 +11,18 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runAndroidWizard } from "../../../../src/lib/wizard/android/android-wizard.js";
 import { reportCliError } from "../../../../src/lib/error-reporting.js";
+import { Sentry } from "../../../../src/lib/wizard/telemetry.js";
 import { WizardExitError } from "../../../../src/lib/errors.js";
 import { execute } from "../../../../src/lib/wizard/utils/bash.js";
 import {
   addSentryCliConfig,
   getOrAskForProjectData,
 } from "../../../../src/lib/wizard/utils/clack/index.js";
-import { setWizardAnswers } from "../../../../src/lib/wizard/utils/answers.js";
+import {
+  answerFlagQuestion,
+  setWizardAnswers,
+} from "../../../../src/lib/wizard/utils/answers.js";
+import { clack } from "../../../../src/lib/wizard/utils/clack/prompts.js";
 import type { WizardProjectData } from "../../../../src/lib/wizard/utils/project-data.js";
 import type { WizardOptions } from "../../../../src/lib/wizard/utils/types.js";
 
@@ -88,7 +94,7 @@ describe("runAndroidWizard", () => {
     );
     projectDir = mkdtempSync(path.join(tmpdir(), "android-wizard-test-"));
     process.chdir(projectDir);
-    setWizardAnswers({ logs: false });
+    setWizardAnswers({ logs: false, tracing: true, profiling: true });
   });
 
   afterEach(() => {
@@ -113,6 +119,39 @@ describe("runAndroidWizard", () => {
     );
   }
 
+  function writeActivity(): string {
+    const activityDir = path.join(
+      projectDir,
+      "app",
+      "src",
+      "main",
+      "java",
+      "com",
+      "example",
+    );
+    mkdirSync(activityDir, { recursive: true });
+    const activityFile = path.join(activityDir, "MainActivity.kt");
+    writeFileSync(
+      activityFile,
+      `package com.example\n\nclass MainActivity : Activity() {\n    override fun onCreate(savedInstanceState: Bundle?) {\n        super.onCreate(savedInstanceState)\n    }\n}\n`,
+    );
+    return activityFile;
+  }
+
+  /** An app with a main activity, so the wizard runs to the end. */
+  function writeAppWithActivity(): void {
+    writeApp(MAIN_ACTIVITY_MANIFEST);
+    writeActivity();
+  }
+
+  /** What the run wrote to stdout. */
+  function output(): string {
+    return vi
+      .mocked(process.stdout.write)
+      .mock.calls.map(([chunk]) => String(chunk))
+      .join("");
+  }
+
   async function expectNonZeroExit(message: string): Promise<void> {
     const error = await runAndroidWizard(OPTIONS).catch(
       (thrown: unknown) => thrown,
@@ -120,22 +159,76 @@ describe("runAndroidWizard", () => {
     expect(error).toBeInstanceOf(WizardExitError);
     expect((error as WizardExitError).exitCode).not.toBe(0);
     expect(reportCliError).not.toHaveBeenCalled();
-    const output = vi
-      .mocked(process.stdout.write)
-      .mock.calls.map(([chunk]) => String(chunk))
-      .join("");
-    expect(output).toContain(message);
+    expect(output()).toContain(message);
   }
 
   it("exits non-zero without a Gradle project", async () => {
     await expectNonZeroExit("No Gradle project found.");
   });
 
-  it("exits non-zero when the Gradle sync fails", async () => {
-    writeApp(MAIN_ACTIVITY_MANIFEST);
-    vi.mocked(execute).mockRejectedValue(new Error("build failed"));
+  describe("Gradle plugin", () => {
+    const manifestFile = () =>
+      path.join(projectDir, "app", "src", "main", "AndroidManifest.xml");
+    let activityFile: string;
+    let setTag: ReturnType<typeof vi.spyOn>;
 
-    await expectNonZeroExit("The Gradle sync failed");
+    beforeEach(() => {
+      writeApp(MAIN_ACTIVITY_MANIFEST);
+      activityFile = writeActivity();
+      setTag = vi.spyOn(Sentry, "setTag");
+    });
+
+    it("finishes the setup and blames the build environment when ./gradlew fails", async () => {
+      const stderr =
+        "FAILURE: Build failed with an exception.\n\n* What went wrong:\nAndroid Gradle plugin requires Java 17 to run. You are currently using Java 11.";
+      vi.mocked(execute).mockRejectedValue(
+        Object.assign(new Error(`Command failed: ./gradlew\n${stderr}`), {
+          stdout: "",
+          stderr,
+        }),
+      );
+
+      await runAndroidWizard(OPTIONS);
+
+      expect(readFileSync(manifestFile(), "utf8")).toContain("io.sentry.dsn");
+      expect(readFileSync(activityFile, "utf8")).toContain(
+        "Sentry.captureException",
+      );
+      expect(reportCliError).not.toHaveBeenCalled();
+      expect(output()).toContain("The Gradle build failed after adding");
+      expect(output()).toContain("rather than the Sentry plugin");
+      expect(output()).toContain("You are currently using Java 11.");
+      expect(output()).toContain(
+        "https://docs.sentry.io/platforms/android/#install",
+      );
+      expect(output()).toContain("the Gradle build verification failed");
+      expect(output()).not.toContain("Successfully installed");
+      expect(setTag).toHaveBeenCalledWith("gradle-plugin-added", true);
+      expect(setTag).toHaveBeenCalledWith("gradle-check", "failed");
+    });
+
+    it("exits non-zero with the plugin message when build.gradle can't be written", async () => {
+      chmodSync(path.join(projectDir, "app", "build.gradle"), 0o444);
+
+      await expectNonZeroExit("Could not add the");
+
+      expect(output()).not.toContain("Gradle build failed");
+      expect(execute).not.toHaveBeenCalled();
+      expect(readFileSync(manifestFile(), "utf8")).toBe(MAIN_ACTIVITY_MANIFEST);
+      expect(setTag).toHaveBeenCalledWith("gradle-plugin-added", false);
+      expect(setTag).toHaveBeenCalledWith("gradle-check", "skipped");
+    });
+
+    it("reports success when ./gradlew passes", async () => {
+      await runAndroidWizard(OPTIONS);
+
+      expect(readFileSync(manifestFile(), "utf8")).toContain("io.sentry.dsn");
+      expect(output()).toContain("Successfully installed");
+      expect(output()).not.toContain("Gradle build failed");
+      expect(output()).not.toContain("verification failed");
+      expect(setTag).toHaveBeenCalledWith("gradle-plugin-added", true);
+      expect(setTag).toHaveBeenCalledWith("gradle-check", "passed");
+    });
   });
 
   it("exits non-zero without a main activity", async () => {
@@ -156,21 +249,7 @@ describe("runAndroidWizard", () => {
       vi.mocked(addSentryCliConfig).mockImplementation(
         actual.addSentryCliConfig,
       );
-      writeApp(MAIN_ACTIVITY_MANIFEST);
-      const activityDir = path.join(
-        projectDir,
-        "app",
-        "src",
-        "main",
-        "java",
-        "com",
-        "example",
-      );
-      mkdirSync(activityDir, { recursive: true });
-      writeFileSync(
-        path.join(activityDir, "MainActivity.kt"),
-        `package com.example\n\nclass MainActivity : Activity() {\n    override fun onCreate(savedInstanceState: Bundle?) {\n        super.onCreate(savedInstanceState)\n    }\n}\n`,
-      );
+      writeAppWithActivity();
     });
 
     function readProperties(): string {
@@ -195,6 +274,114 @@ describe("runAndroidWizard", () => {
 
       expect(readProperties()).toContain("auth.token=sntrys_token");
       expect(readProperties()).not.toContain("defaults.url");
+    });
+  });
+
+  describe("tracing and profiling questions", () => {
+    const PROFILING_SKIPPED =
+      "Profiling: no (it only runs during traces, so it needs Tracing)";
+    let setTag: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      setTag = vi.spyOn(Sentry, "setTag");
+      writeAppWithActivity();
+    });
+
+    function readManifest(): string {
+      return readFileSync(
+        path.join(projectDir, "app", "src", "main", "AndroidManifest.xml"),
+        "utf8",
+      );
+    }
+
+    /** Answer the asked questions with `answers`, keyed by flag; return the flags asked, in order. */
+    function answerQuestions(
+      answers: Partial<Record<"tracing" | "logs" | "profiling", boolean>>,
+    ): string[] {
+      const asked: string[] = [];
+      vi.spyOn(clack, "select").mockImplementation(({ message }) => {
+        const flag = (["tracing", "logs", "profiling"] as const).find(
+          (candidate) => message === answerFlagQuestion(candidate),
+        );
+        if (!flag) {
+          throw new Error(`Unexpected question: ${message}`);
+        }
+        asked.push(flag);
+        return Promise.resolve(answers[flag] ?? true);
+      });
+      return asked;
+    }
+
+    it.each([
+      { flags: "--no-tracing", answers: { logs: false, tracing: false } },
+      {
+        flags: "--no-tracing --profiling",
+        answers: { logs: false, tracing: false, profiling: true },
+      },
+    ])("$flags skips the Profiling question", async ({ answers }) => {
+      setWizardAnswers(answers);
+      const asked = answerQuestions({});
+
+      await runAndroidWizard(OPTIONS);
+
+      expect(asked).toEqual([]);
+      expect(output()).toContain(PROFILING_SKIPPED);
+      expect(readManifest()).toContain("io.sentry.dsn");
+      expect(readManifest()).not.toContain("io.sentry.traces.");
+      expect(setTag).toHaveBeenCalledWith("enable-tracing", false);
+      expect(setTag).toHaveBeenCalledWith("enable-profiling", false);
+    });
+
+    it("--tracing --no-profiling writes tracing without profiling", async () => {
+      setWizardAnswers({ logs: false, tracing: true, profiling: false });
+
+      await runAndroidWizard(OPTIONS);
+
+      expect(output()).not.toContain(PROFILING_SKIPPED);
+      expect(readManifest()).toContain(
+        '<meta-data android:name="io.sentry.traces.sample-rate" android:value="1.0" />',
+      );
+      expect(readManifest()).toContain(
+        '<meta-data android:name="io.sentry.traces.user-interaction.enable" android:value="true" />',
+      );
+      expect(readManifest()).not.toContain("io.sentry.traces.profiling");
+      expect(setTag).toHaveBeenCalledWith("enable-tracing", true);
+      expect(setTag).toHaveBeenCalledWith("enable-profiling", false);
+    });
+
+    it("asks Tracing, Logs, then Profiling when no flags are given", async () => {
+      setWizardAnswers({});
+      const asked = answerQuestions({});
+
+      await runAndroidWizard(OPTIONS);
+
+      expect(asked).toEqual(["tracing", "logs", "profiling"]);
+      // Yes to everything gives today's setup plus profiling.
+      expect(readManifest()).toContain("io.sentry.traces.sample-rate");
+      expect(readManifest()).toContain(
+        "io.sentry.traces.user-interaction.enable",
+      );
+      expect(readManifest()).toContain(
+        '<meta-data android:name="io.sentry.traces.profiling.session-sample-rate" android:value="1.0" />',
+      );
+      expect(readManifest()).toContain(
+        '<meta-data android:name="io.sentry.traces.profiling.lifecycle" android:value="trace" />',
+      );
+      expect(readManifest()).toContain("io.sentry.logs.enabled");
+      expect(setTag).toHaveBeenCalledWith("enable-tracing", true);
+      expect(setTag).toHaveBeenCalledWith("enable-profiling", true);
+      expect(setTag).toHaveBeenCalledWith("enable-logs", true);
+    });
+
+    it("doesn't ask Profiling when Tracing is answered no", async () => {
+      setWizardAnswers({});
+      const asked = answerQuestions({ tracing: false });
+
+      await runAndroidWizard(OPTIONS);
+
+      expect(asked).toEqual(["tracing", "logs"]);
+      expect(output()).toContain(PROFILING_SKIPPED);
+      expect(readManifest()).not.toContain("io.sentry.traces.");
     });
   });
 });

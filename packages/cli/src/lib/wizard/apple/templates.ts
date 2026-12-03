@@ -52,27 +52,57 @@ export function isSentryUploadScript(shellScript: string): boolean {
   );
 }
 
-export const scriptInputPath =
-  '"${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}/Contents/Resources/DWARF/${TARGET_NAME}"';
+/** The debug-symbol file the upload build phase reads. */
+export const scriptInputFile =
+  "${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}/Contents/Resources/DWARF/${TARGET_NAME}";
 
-export function getSwiftSnippet(dsn: string, enableLogs: boolean): string {
+/** `scriptInputFile` quoted, as the build phase stores it in the `.pbxproj`. */
+export const scriptInputPath = `"${scriptInputFile}"`;
+
+/** What the SDK init snippet sets up, as the wizard's questions answered. */
+export type SnippetOptions = {
+  dsn: string;
+  enableLogs: boolean;
+  enableTracing: boolean;
+  /** Profiling with the trace lifecycle runs only during traces, so it needs tracing. */
+  enableProfiling: boolean;
+};
+
+export function getSwiftSnippet({
+  dsn,
+  enableLogs,
+  enableTracing,
+  enableProfiling,
+}: SnippetOptions): string {
   let snippet = `        SentrySDK.start { options in
             options.dsn = "${dsn}"
 
             // Adds IP for users.
             // For more information, visit: https://docs.sentry.io/platforms/apple/data-management/data-collected/
             options.sendDefaultPii = true
+`;
 
+  if (enableTracing) {
+    snippet += `
             // Set tracesSampleRate to 1.0 to capture 100% of transactions for performance monitoring.
             // We recommend adjusting this value in production.
             options.tracesSampleRate = 1.0
+`;
+  }
 
+  if (enableProfiling) {
+    snippet += `
+            #if !(os(watchOS) || os(tvOS) || os(visionOS))
             // Configure profiling. Visit https://docs.sentry.io/platforms/apple/profiling/ to learn more.
             options.configureProfiling = {
                 $0.sessionSampleRate = 1.0 // We recommend adjusting this value in production.
                 $0.lifecycle = .trace
             }
+            #endif
+`;
+  }
 
+  snippet += `
             // Uncomment the following lines to add more data to your events
             // options.attachScreenshot = true // This adds a screenshot to the error events
             // options.attachViewHierarchy = true // This adds the view hierarchy to the error events`;
@@ -80,36 +110,55 @@ export function getSwiftSnippet(dsn: string, enableLogs: boolean): string {
   if (enableLogs) {
     snippet += `
             
-            // Enable experimental logging features
-            options.experimental.enableLogs = true`;
+            // Enable logs to be sent to Sentry
+            options.enableLogs = true`;
   }
 
   snippet += `
         }
-        // Remove the next line after confirming that your Sentry integration is working.
-        SentrySDK.capture(message: "This app uses Sentry! :)")\n`;
+        #if DEBUG
+        // Sends a test event in Debug builds. Remove these lines after confirming that your Sentry integration is working.
+        SentrySDK.capture(message: "This app uses Sentry! :)")
+        #endif\n`;
 
   return snippet;
 }
 
-export function getObjcSnippet(dsn: string, enableLogs: boolean): string {
+export function getObjcSnippet({
+  dsn,
+  enableLogs,
+  enableTracing,
+  enableProfiling,
+}: SnippetOptions): string {
   let snippet = `    [SentrySDK startWithConfigureOptions:^(SentryOptions * options) {
         options.dsn = @"${dsn}";
 
         // Adds IP for users.
         // For more information, visit: https://docs.sentry.io/platforms/apple/data-management/data-collected/
         options.sendDefaultPii = YES;
+`;
 
+  if (enableTracing) {
+    snippet += `
         // Set tracesSampleRate to 1.0 to capture 100% of transactions for performance monitoring.
         // We recommend adjusting this value in production.
         options.tracesSampleRate = @1.0;
+`;
+  }
 
+  if (enableProfiling) {
+    snippet += `
+        #if !(TARGET_OS_WATCH || TARGET_OS_TV || TARGET_OS_VISION)
         // Configure profiling. Visit https://docs.sentry.io/platforms/apple/profiling/ to learn more.
         options.configureProfiling = ^(SentryProfileOptions *profiling) {
             profiling.sessionSampleRate = 1.0; // We recommend adjusting this value in production.
-            profiling.lifecycle = SentryProfilingLifecycleTrace;
+            profiling.lifecycle = SentryProfileLifecycleTrace;
         };
+        #endif
+`;
+  }
 
+  snippet += `
         //Uncomment the following lines to add more data to your events
         //options.attachScreenshot = YES; //This will add a screenshot to the error events
         //options.attachViewHierarchy = YES; //This will add the view hierarchy to the error events`;
@@ -117,14 +166,16 @@ export function getObjcSnippet(dsn: string, enableLogs: boolean): string {
   if (enableLogs) {
     snippet += `
         
-        // Enable experimental logging features
-        options.experimental.enableLogs = YES;`;
+        // Enable logs to be sent to Sentry
+        options.enableLogs = YES;`;
   }
 
   snippet += `
     }];
-    //Remove the next line after confirming that your Sentry integration is working.
-    [SentrySDK captureMessage:@"This app uses Sentry!"];\n`;
+    #if DEBUG
+    // Sends a test event in Debug builds. Remove these lines after confirming that your Sentry integration is working.
+    [SentrySDK captureMessage:@"This app uses Sentry!"];
+    #endif\n`;
 
   return snippet;
 }
