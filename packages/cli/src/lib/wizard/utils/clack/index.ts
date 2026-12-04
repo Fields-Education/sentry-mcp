@@ -24,11 +24,15 @@ import { sentry } from "../../../app-identity.js";
 import { CLI_VERSION } from "../../../constants.js";
 import { reportCliError } from "../../../error-reporting.js";
 import { WizardExitError } from "../../../errors.js";
+import {
+  getUncommittedOrUntrackedFilePaths,
+  gitignoreHasEntry,
+  isInsideGitWorkTree,
+} from "../../../git.js";
 import { isSea } from "../../../react-native/wrap-call.js";
 import { spawnUserCommand } from "../../../windows-spawn.js";
 import { Sentry, traceStep } from "../../telemetry.js";
 import { debug } from "../debug.js";
-import { getUncommittedOrUntrackedFilePaths, isInGitRepo } from "../git.js";
 import {
   getPackageVersion,
   hasPackageInstalled,
@@ -71,7 +75,8 @@ export interface CliSetupConfig {
 }
 
 export interface CliSetupConfigContent {
-  authToken: string;
+  /** Omit to write the config without an auth token line. */
+  authToken?: string | undefined;
   org?: string | undefined;
   project?: string | undefined;
   url?: string | undefined;
@@ -198,12 +203,7 @@ export async function confirmContinueIfNoOrDirtyGitRepo({
   nonInteractive?: boolean | undefined;
 }): Promise<void> {
   return await traceStep("check-git-status", async () => {
-    if (
-      !isInGitRepo({
-        cwd: cwd,
-      }) &&
-      ignoreGitChanges !== true
-    ) {
+    if (!isInsideGitWorkTree(cwd) && ignoreGitChanges !== true) {
       if (nonInteractive) {
         clack.log.error(
           "Project is not inside a git repository in non-interactive mode. Run from a git repository or pass --force to skip this safety check.",
@@ -228,9 +228,8 @@ export async function confirmContinueIfNoOrDirtyGitRepo({
       return;
     }
 
-    const uncommittedOrUntrackedFilePaths = getUncommittedOrUntrackedFilePaths({
-      cwd: cwd,
-    });
+    const uncommittedOrUntrackedFilePaths =
+      getUncommittedOrUntrackedFilePaths(cwd);
 
     if (uncommittedOrUntrackedFilePaths.length && ignoreGitChanges !== true) {
       clack.log.warn(
@@ -619,7 +618,7 @@ export async function addSentryCliConfig(
 
     if (setupConfig.gitignore) {
       await addCliConfigFileToGitIgnore(setupConfig.filename);
-    } else {
+    } else if (authToken) {
       clack.log.warn(
         chalk.yellow("DO NOT commit auth token to your repository!"),
       );
@@ -785,7 +784,7 @@ async function addCliConfigFileToGitIgnore(filename: string): Promise<void> {
 
   try {
     const gitignoreContent = await promises.readFile(gitignorePath, "utf8");
-    if (gitignoreContent.split(/\r?\n/).includes(filename)) {
+    if (gitignoreHasEntry(gitignoreContent, filename)) {
       clack.log.info(
         `${chalk.bold(".gitignore")} already has ${chalk.bold(
           filename,
@@ -816,7 +815,7 @@ async function addCliConfigFileToGitIgnore(filename: string): Promise<void> {
  * in a git repo or nothing changed.
  */
 function getFormatterTargetFiles(): string[] | null {
-  if (!isInGitRepo({ cwd: undefined })) {
+  if (!isInsideGitWorkTree()) {
     return null;
   }
 
