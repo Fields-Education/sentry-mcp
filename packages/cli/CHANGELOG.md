@@ -3,6 +3,98 @@
 Entries through 0.45.0 come from the [original CLI changelog at its 0.45.0 tag](https://github.com/getsentry/cli/blob/0.45.0/CHANGELOG.md).
 
 <!-- Craft generates notes for each CLI release. -->
+## 4.2.0
+
+Scripts get clearer executable guidance, legacy systems receive a compatible fallback, musl setup explains dependencies, and CI avoids unnecessary first-install authentication waits.
+
+### New Features ✨
+
+v3 scripts invoking sentry-cli now fail clearly; update them to invoke sentry, while npm retains its existing executable.
+
+- (cli) Fail clearly when v3 scripts call sentry-cli by @BYK with @sentry-junior in [#2929](https://github.com/getsentry/toolkit/pull/2929)
+
+### Bug Fixes 🐛
+
+On glibc &lt;2.28, unpinned installs use 3.8.2; pinned v4/nightlies still stop. Piped musl installs require bash; CI skips first-install login.
+
+#### CLI
+
+The installer now runs as POSIX sh across dash, BusyBox ash, and bash. On glibc below 2.28, unpinned installs fall back to sentry-cli 3.8.2, while pinned v4 versions and nightlies still stop; use the 3.8.2 pin on those hosts. Musl failures now report exact missing apk packages. In CI, first-install login is skipped and a hint is printed, so jobs no longer wait for OAuth expiry; stored credentials and local-terminal login are unchanged.
+
+- Install v3 on old glibc and make the installer POSIX sh by @BYK with @sentry-junior in [#2927](https://github.com/getsentry/toolkit/pull/2927)
+- Stop the installer early on old glibc and name exact musl packages by @BYK with @sentry-junior in [#2926](https://github.com/getsentry/toolkit/pull/2926)
+- Skip the first-install login in CI by @BYK with @sentry-junior in [#2925](https://github.com/getsentry/toolkit/pull/2925)
+
+## 4.1.0
+
+Developers get more predictable CLI releases and searches, while local workflows retain compact paths and remembered editor settings.
+
+### New Features ✨
+
+CLI adds zstd-first releases and opt-out project defaults; Local gains compact paths and saved editor choices.
+
+#### CLI
+
+CLI release builds now publish zstd assets alongside gzip, with installers and upgrades trying zstd when available before gzip and raw binaries; checksum validation remains fatal, and the registry-down fallback remains gzip. Project creation adds --no-default-rules to send default\_rules: false; without it, behavior is unchanged.
+
+- Ship zstd release downloads by @BYK with @sentry-junior in [#2923](https://github.com/getsentry/toolkit/pull/2923)
+- Add --no-default-rules flag to project create by @Pybsama and @BYK with @sentry-junior in [#2661](https://github.com/getsentry/toolkit/pull/2661)
+
+#### Local
+
+Sentry Local now shows compact session folder names while retaining full paths in tooltips, screen-reader text, search, and unchanged JSON output; directory tables keep the most recent folders visible. Stack frames can open in Grok Build, VS Code, Zed, or Devin Desktop, with the selected editor saved as the default.
+
+- Show the session folder name instead of the full path by @MathurAditya724 with @sentry-junior in [#2908](https://github.com/getsentry/toolkit/pull/2908)
+- Pick the editor that stack frames open in by @MathurAditya724 with @sentry-junior in [#2901](https://github.com/getsentry/toolkit/pull/2901)
+
+### Bug Fixes 🐛
+
+CLI diagnostics improve; search\_events requires dataset, queries run as written, search\_errors forbids transformations, and three tools make transformations optional.
+
+#### CLI
+
+CLI errors now include normalized endpoint context, while 501 responses from non-SaaS self-hosted endpoints are silenced without silencing SaaS 501s. Formatters tolerate missing deploy environment, release version, and organization slug. Sourcemap injection preserves leading directives, Linux binaries use Node 24 for slimmer glibc images, and responses no longer crash after successful API calls when optional fields are absent.
+
+- Tag SDK API errors with their endpoint and silence self-hosted 501s by @BYK with @sentry-junior in [#2922](https://github.com/getsentry/toolkit/pull/2922)
+- Render responses that omit deploy environment, release version, or org slug by @BYK with @sentry-junior in [#2921](https://github.com/getsentry/toolkit/pull/2921)
+- Keep directives first during sourcemap injection by @joaoviana and @BYK with @claude and @sentry-junior in [#2904](https://github.com/getsentry/toolkit/pull/2904)
+- Build the Linux binaries on Node 24 so slim images run them by @BYK with @sentry-junior in [#2902](https://github.com/getsentry/toolkit/pull/2902)
+
+#### Other
+
+- (search) Run every search query as written and link the syntax docs by @dcramer with @sentry-junior in [#2846](https://github.com/getsentry/toolkit/pull/2846)
+
+## 4.0.1
+
+Linux distribution and local viewing gain broader access and clearer workflows, while repository safeguards and script compatibility reduce setup friction.
+
+### New Features ✨
+
+Linux musl binaries expand CLI distribution; Local pane sizing preserves resizing, saved widths, and one-time format migration.
+
+- (cli) Publish the Linux musl binaries to the CDN and app:sentry-cli by @BYK with @sentry-junior in [#2900](https://github.com/getsentry/toolkit/pull/2900)
+- (local) Size list panes to the window by default by @MathurAditya724 with @sentry-junior in [#2893](https://github.com/getsentry/toolkit/pull/2893)
+
+### Bug Fixes 🐛
+
+CLI repository, PATH, DSN, and wizard fixes accompany React Native Xcode script compatibility and argument forwarding.
+
+#### CLI
+
+CLI fixes improve repository matching, Windows PATH status parsing, .env DSN extraction, and wizard token-file protection. React Native Xcode now accepts a v3-style executable build-script positional argument when --build-script is absent; use --build-script when specifying the v4 form, and it takes precedence if both are provided. Remaining arguments are passed to the selected script.
+
+- Fall back to case-insensitive origin matching and log git remote errors in resolveCommitSpec by @Pybsama in [#2754](https://github.com/getsentry/toolkit/pull/2754)
+- Strip CRLF error lines and trim final status token in addToWindowsUserPath by @Pybsama in [#2753](https://github.com/getsentry/toolkit/pull/2753)
+- Accept v3's build script positional in react-native xcode by @BYK with @sentry-junior in [#2899](https://github.com/getsentry/toolkit/pull/2899)
+- Handle empty/exported .env DSN assignments and log non-ENOENT scan errors by @Pybsama in [#2762](https://github.com/getsentry/toolkit/pull/2762)
+- Create .gitignore for the wizard's auth token file by @msonnb with @claude in [#2796](https://github.com/getsentry/toolkit/pull/2796)
+
+### Documentation 📚
+
+Local viewer guidance clarifies flags, connection flows, redirects, and hosted-viewer access.
+
+- (local) Document the viewer's connect links and root redirect by @MathurAditya724 with @sentry-junior in [#2894](https://github.com/getsentry/toolkit/pull/2894)
+
 ## 4.0.0
 
 The release tightens CLI security and targeting, changes authentication and upload workflows, expands documentation, and updates transport and upgrade behavior.
