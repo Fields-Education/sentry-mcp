@@ -70,6 +70,21 @@ printf '%s\\n' "$0" >> "$SENTRY_TEST_DIR/post-binary"
 exit "\${SENTRY_TEST_POST_EXIT:-0}"
 `;
 
+const OPT_OUT_CASES = ["SENTRY_CLI_NO_TELEMETRY", "DO_NOT_TRACK"].flatMap(
+  (name) => [
+    ...["1", "true", "TRUE", "yes", "on"].map((value) => ({
+      name,
+      value,
+      reports: false,
+    })),
+    ...["0", "false", "FALSE", "no", "off", ""].map((value) => ({
+      name,
+      value,
+      reports: true,
+    })),
+  ],
+);
+
 const hostAsset = `sentry-${process.platform === "darwin" ? "darwin" : "linux"}-${process.arch === "arm64" ? "arm64" : "x64"}`;
 const served: ServedAsset = {
   name: hostAsset,
@@ -690,7 +705,7 @@ exit 127
         "Sentry CLI v4 needs glibc 2.28 or later, and this system has glibc 2.17. Installing the last v3 release",
       );
       expect(recorded("curl-urls")).toEqual(["https://sentry.io/get-cli/"]);
-      expect(recorded("v3-install")).toEqual([`3.8.2 ${installDir}`]);
+      expect(recorded("v3-install")).toEqual([`3 ${installDir}`]);
       expect(recorded("setup-args")).toEqual([]);
     });
 
@@ -708,7 +723,7 @@ exit 127
 
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain(
-        "curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION=3.8.2 sh",
+        "curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION=3 sh",
       );
       expect(recorded("curl-urls")).toEqual([]);
     });
@@ -732,6 +747,25 @@ exit 127
     expect(report.tags["registry.status"]).toBe("503");
     expect(report.tags["registry.curl_exit"]).toBe("0");
   });
+
+  test.each(OPT_OUT_CASES)(
+    "$name=$value sends the error report: $reports",
+    ({ name, value, reports }) => {
+      applyScenario(
+        { ...at(INSTALL_SCENARIOS, 0), registry: { status: 503 } },
+        served,
+        testDir,
+        env,
+      );
+      delete env["SENTRY_CLI_NO_TELEMETRY"];
+      env[name] = value;
+
+      const result = install();
+
+      expect(result.status).not.toBe(0);
+      expect(existsSync(join(testDir, "error-report"))).toBe(reports);
+    },
+  );
 
   const shIsBash =
     spawnSync("sh", ["-c", 'echo "${BASH_VERSION:-}"'], {
