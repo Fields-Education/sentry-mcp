@@ -214,8 +214,8 @@ catalogs:
       specifier: ^1.2.3
       version: 1.2.3
     '@sentry/api':
-      specifier: 3.26.0
-      version: 3.26.0
+      specifier: 3.34.0
+      version: 3.34.0
     '@sentry/cloudflare':
       specifier: 11.27.0
       version: 11.27.0
@@ -590,6 +590,9 @@ importers:
       '@radix-ui/react-tooltip':
         specifier: ^1.4.1
         version: 1.4.1(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@sentry/react':
+        specifier: 'catalog:'
+        version: 11.27.0(react-router@7.18.5(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react@19.2.8)
       '@shikijs/core':
         specifier: ^3.23.0
         version: 3.23.0
@@ -663,6 +666,9 @@ importers:
       '@rolldown/plugin-babel':
         specifier: ^0.3.1
         version: 0.3.1(@babel/core@7.29.13(supports-color@10.1.0))(@babel/runtime@7.28.4)(rolldown@1.3.2)(vite@8.3.3(@types/node@24.13.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.13)(yaml@2.9.0))
+      '@sentry/vite-plugin':
+        specifier: 'catalog:'
+        version: 11.27.0(rollup@4.62.4)
       '@testing-library/react':
         specifier: ^16.3.2
         version: 16.3.3(@testing-library/dom@10.4.2)(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
@@ -725,7 +731,7 @@ importers:
         version: 2.1.7(hono@4.13.18)
       '@sentry/api':
         specifier: 'catalog:'
-        version: 3.26.0(valibot@1.4.2(typescript@7.0.2))(zod@4.6.7)
+        version: 3.34.0(valibot@1.4.2(typescript@7.0.2))(zod@4.6.7)
       '@sentry/core':
         specifier: 'catalog:'
         version: 11.27.0
@@ -1106,7 +1112,7 @@ importers:
         version: 2.4.0
       '@sentry/api':
         specifier: 'catalog:'
-        version: 3.26.0(valibot@1.4.2(typescript@7.0.2))(zod@4.6.7)
+        version: 3.34.0(valibot@1.4.2(typescript@7.0.2))(zod@4.6.7)
       '@sentry/core':
         specifier: 'catalog:'
         version: 11.27.0
@@ -1315,7 +1321,7 @@ importers:
     dependencies:
       '@sentry/api':
         specifier: 'catalog:'
-        version: 3.26.0(valibot@1.4.2(typescript@7.0.2))(zod@4.6.7)
+        version: 3.34.0(valibot@1.4.2(typescript@7.0.2))(zod@4.6.7)
       '@sentry/http':
         specifier: workspace:*
         version: link:../http
@@ -4613,8 +4619,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@sentry/api@3.26.0':
-    resolution: {integrity: sha512-KUaHcMN77jjsHu+6zyGe0EjhKDymr3CZGQUMC9RL6sMDYtmerNxoHAe4ap9xwMBTFmOUl1kuSgl57N5Q8bD6vQ==}
+  '@sentry/api@3.34.0':
+    resolution: {integrity: sha512-Ii/G4FGaIe+iCzHs5sHDz+MEMhu/rnMYnGnozat5QsaJak/Xw63l8ZR/JG76p20jQwh1uZ/1YXK8AryKSHAAwQ==}
     engines: {node: '>=22'}
     peerDependencies:
       valibot: '*'
@@ -11838,7 +11844,7 @@ snapshots:
   '@rollup/rollup-win32-x64-msvc@4.62.4':
     optional: true
 
-  '@sentry/api@3.26.0(valibot@1.4.2(typescript@7.0.2))(zod@4.6.7)':
+  '@sentry/api@3.34.0(valibot@1.4.2(typescript@7.0.2))(zod@4.6.7)':
     dependencies:
       p-limit: 7.3.3
       typescript: '@typescript/typescript6@6.0.2'
