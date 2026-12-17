@@ -146,14 +146,16 @@ Use a key whose `isActive` is `true`. Sentry silently drops events sent with a d
 
 ## 5. Choose features
 
-Error monitoring is always on. Suggest the features that fit the app, check
-in the docs that its SDKs support them, and ask the user which to enable:
+Error monitoring is always on. Turn on tracing and logs too wherever the SDKs
+support them; don't ask first. Suggest the other features that fit the app,
+check in the docs that its SDKs support them, and ask the user which of those
+to enable:
 
 | Feature             | What it gives you                                                 | Suggest it when                                    |
 | ------------------- | ----------------------------------------------------------------- | -------------------------------------------------- |
 | Errors and issues   | Exceptions and crashes, grouped into issues with stack traces     | Always on                                          |
-| Tracing             | Request and transaction performance, distributed across services  | Web servers, APIs, frontends                       |
-| Logs                | Structured logs, linked to the trace and the error they belong to | Backends, workers                                  |
+| Tracing             | Request and transaction performance, distributed across services  | On wherever the SDK supports it                    |
+| Logs                | Structured logs, linked to the trace and the error they belong to | On wherever the SDK supports it                    |
 | Metrics             | Custom counters, gauges, and distributions                        | Backends with business metrics                     |
 | Session Replay      | Video-like replays of user sessions around errors                 | The app has browser code                           |
 | Profiling           | Function-level CPU profiles of slow code                          | Backends, mobile apps                              |
@@ -174,7 +176,28 @@ add.
 
 ## 6. Install and configure the SDKs
 
-For each SDK and integration from step 3, read its docs page and follow it:
+For an app whose framework `sentry wizard` covers, run the wizard instead of
+editing its files yourself. It is tested against each framework, and it also
+sets up source map or debug symbol uploads. It covers Next.js, Nuxt, Remix,
+React Router, SvelteKit, Angular, Cloudflare, React Native, Flutter, iOS, and
+Android. Read its questions with `sentry schema wizard answers`, and answer
+them in a JSON file: the features from step 5 (`tracing`, `logs`, `replay`,
+...), and the rest the way the user would. Then run it in the app's
+directory, with the project from step 4, and close its input so it never
+waits on a prompt:
+
+```bash
+cd apps/web
+sentry wizard my-org/my-project nextjs --answers answers.json < /dev/null
+```
+
+If it stops on a question you didn't answer, it prints the question's id. Add
+the answer and run it again. When it's done, read back every file it changed,
+and apply the rules below that it doesn't, such as the production sample
+rate and data collection.
+
+For every other app, and for each integration from step 3, read the docs page
+and follow it:
 
 ```bash
 sentry docs "How do I set up Sentry in <framework> on <runtime>?"
@@ -187,8 +210,8 @@ sentry docs "How do I add the <library> integration in <framework>?"
   profiling. A docs page's install command can list fewer packages than its
   code imports. In a workspace, install into the app,
   not the root, and keep the project's conventions (such as pnpm catalogs).
-- Configure only the features the user chose. Docs snippets include options
-  for other features; leave those out.
+- Configure errors, tracing, logs, and the features the user chose. Docs
+  snippets include options for other features; leave those out.
 - Add an integration only when the docs say it isn't enabled by default.
 - Put the DSN in the SDK init code, the way the docs do; a DSN is not a
   secret. If the project already reads the DSN from an environment variable,
@@ -200,10 +223,14 @@ sentry docs "How do I add the <library> integration in <framework>?"
   and leaving `dataCollection` unset collects user info, cookies, headers,
   request bodies, and AI prompts. Write an explicit `dataCollection` that
   turns off what the user didn't agree to.
-- Sample rates of `1.0` are right for development. Tell the user to lower
-  them for production traffic.
+- Set the trace sample rate by environment: `1.0` in development, so you can
+  see a trace when you verify, and a low rate above `0` in production, such
+  as `0.1`, unless the project already has one. Never write `0`: it turns
+  tracing off while it looks configured. Use a check that works where the
+  code runs, such as the framework's environment, and tell the user which
+  rates you chose.
 - Match the project's code style, and don't change code unrelated to Sentry.
-- Don't run `npx @sentry/wizard`; it is interactive and expects a human.
+- Run the wizard as `sentry wizard`, not `npx @sentry/wizard`.
 
 A few setups need more than an init call. The docs cover them; check that
 you didn't skip them:
