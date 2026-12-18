@@ -61,10 +61,23 @@ export {
 } from "./api/dropped-events.js";
 export { isNotFoundApiError } from "./api/error-guards.js";
 export {
+  type EventCommitters,
+  getEventCommitters,
+  getStacktraceLink,
+} from "./api/event-context.js";
+export {
+  getMemberTeams,
+  listMembers,
+  listMembersPaginated,
+  listProjectMembers,
+  type SentryMember,
+} from "./api/members.js";
+export {
   downloadEventAttachment,
   findEventAcrossOrgs,
   getEvent,
   getEventAttachment,
+  getEventAttachmentBytes,
   getLatestEvent,
   listEventAttachments,
   listIssueEvents,
@@ -108,6 +121,7 @@ export {
   prepareRawApiRequest,
   rawApiRequest,
 } from "./api/infrastructure.js";
+export { listAppIssueLinks } from "./api/issue-app-links.js";
 export {
   getIssueActivity,
   type IssueActivity,
@@ -155,7 +169,11 @@ export {
   listLogs,
   listTraceLogs,
 } from "./api/logs.js";
-export { listMonitors, listMonitorsPaginated } from "./api/monitors.js";
+export {
+  getMonitor,
+  listMonitors,
+  listMonitorsPaginated,
+} from "./api/monitors.js";
 export {
   checkTokenAccess,
   getOrganization,
@@ -180,10 +198,12 @@ export {
   MEMBER_PROJECT_CREATION_DISABLED_DETAIL,
   matchesWordBoundary,
   type ProjectSearchResult,
+  type ProjectUpdate,
   type ProjectWithOrg,
   resolveOrgDisplayName,
   searchProjects,
   tryGetPrimaryDsn,
+  updateProject,
 } from "./api/projects.js";
 export {
   correctRefRepositories,
@@ -231,6 +251,7 @@ export {
 } from "./api/org-auth-tokens.js";
 export {
   findRepositoryProjects,
+  findSentryRepository,
   listAllRepositories,
   listRepositories,
   listRepositoriesCached,
@@ -242,11 +263,12 @@ export {
   triggerSolutionPlanning,
 } from "./api/seer.js";
 export {
-  addMemberToTeam,
+  addTeamToProject,
   createTeam,
   listProjectTeams,
   listTeams,
   listTeamsPaginated,
+  removeTeamFromProject,
 } from "./api/teams.js";
 export type {
   FetchMultiSpanDetailsOptions,

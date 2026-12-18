@@ -18,13 +18,17 @@ import {
   type BoundPositional,
   boundPositional,
 } from "../../lib/positional-parse.js";
+import {
+  ID_KINDS,
+  type OrgNameInput,
+  parseOrgNameInput,
+} from "../../lib/id-arguments.js";
 import { resolveOrgInput } from "../../lib/target-positional.js";
 import type { OrgAuthToken } from "../../types/index.js";
 import {
   CREATE_SCOPES,
   ensureTokenScopes,
   explainTokenForbidden,
-  parseOrgScopedArg,
 } from "./shared.js";
 import { sentry } from "../../lib/app-identity.js";
 
@@ -42,7 +46,7 @@ type CreateResult =
 
 /** A token name bound to the organization where it will be created. */
 type TokenCreateTarget = BoundPositional<
-  ReturnType<typeof parseOrgScopedArg>,
+  OrgNameInput,
   { readonly name: string; readonly org: string }
 >;
 
@@ -106,10 +110,10 @@ export const createCommand = buildCommand({
           brief: "[<org>/]<name> - Name of the new token",
           parse: boundPositional(
             ORG_TARGET,
-            (raw) => parseOrgScopedArg(raw, "Token name", usageHint()),
-            async ({ value: name, orgSlug }, context: SentryContext) => {
+            (raw) => parseOrgNameInput(raw, ID_KINDS.newToken, usageHint()),
+            async ({ name, ...input }, context: SentryContext) => {
               const { org } = await resolveOrgInput(
-                { org: orgSlug },
+                input,
                 context.cwd,
                 usageHint(),
               );

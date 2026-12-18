@@ -23,8 +23,22 @@ Create one or more projects
 
 **Flags:**
 - `-t, --team <value> - Team to create the project under`
+- `--repo <value> - Repository to link, as owner/repo (default: the local git remote); must already be connected to the org`
 - `--default-rules - Create the default alert rule for the project (on by default)`
 - `-n, --dry-run - Show what would happen without making changes`
+
+**JSON Fields** (use `--json --fields` to select specific fields):
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `project` | object | The created project |
+| `orgSlug` | string | Organization slug |
+| `teamSlug` | string | Team that owns the project |
+| `dsn` | string \| null | Primary DSN |
+| `url` | string | Project settings URL |
+| `dryRun` | boolean | True when --dry-run made no change |
+| `repository` | object \| null | Repository linked to the project |
+| `setup` | object \| null | Setup guide and signals of the project's platform |
 
 **Examples:**
 
@@ -37,6 +51,9 @@ sentry project create web:javascript api:python-django worker:node
 
 # Create under a specific organization and team
 sentry project create my-org/my-new-app:python --team backend-team
+
+# Link a repository other than the local git remote
+sentry project create my-org/api:python-django --repo my-org/api
 
 # Create a project without the default alert rule
 sentry project create my-app:node --no-default-rules
@@ -149,6 +166,86 @@ sentry project list my-org/ --limit 50
 
 # Output as JSON
 sentry project list my-org/ --json
+```
+
+### `sentry project rename <org/project> <new-slug>`
+
+Rename a project
+
+**Arguments:**
+
+| Argument | Description |
+|----------|-------------|
+| `<org/project>` | &lt;org&gt;/&lt;project&gt; or &lt;project&gt; (search across orgs) |
+| `<new-slug>` | The project's new slug |
+
+**JSON Fields** (use `--json --fields` to select specific fields):
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `id` | string | Project ID |
+| `slug` | string | Project slug |
+| `name` | string | Project name |
+| `platform` | string \| null | Platform of the project |
+| `platforms` | array | Platforms seen in the project's events |
+| `dateCreated` | string | When the project was created (ISO 8601) |
+| `firstEvent` | string \| null | When the project received its first event (ISO 8601) |
+| `status` | string | Project status |
+| `isBookmarked` | boolean | Whether the requesting user bookmarked the project |
+| `isMember` | boolean | Whether the requesting user is a member of a team with access to the project |
+| `hasAccess` | boolean | Whether the requesting user has access to the project |
+| `features` | array | Features enabled for the project |
+| `team` | object \| null | First team with access to the project; use teams instead |
+| `teams` | array | Teams with access to the project |
+| `environments` | array | Environments seen in the project's events |
+| `latestRelease` | object \| null | Latest release of the project |
+| `organization` | object | Organization (detail responses only) |
+
+**Examples:**
+
+```bash
+# Rename a project
+sentry project rename my-org/web web-frontend
+```
+
+### `sentry project set-platform <org/project> <platform>`
+
+Change a project's platform
+
+**Arguments:**
+
+| Argument | Description |
+|----------|-------------|
+| `<org/project>` | &lt;org&gt;/&lt;project&gt; or &lt;project&gt; (search across orgs) |
+| `<platform>` | New platform, e.g. python-django |
+
+**JSON Fields** (use `--json --fields` to select specific fields):
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `id` | string | Project ID |
+| `slug` | string | Project slug |
+| `name` | string | Project name |
+| `platform` | string \| null | Platform of the project |
+| `platforms` | array | Platforms seen in the project's events |
+| `dateCreated` | string | When the project was created (ISO 8601) |
+| `firstEvent` | string \| null | When the project received its first event (ISO 8601) |
+| `status` | string | Project status |
+| `isBookmarked` | boolean | Whether the requesting user bookmarked the project |
+| `isMember` | boolean | Whether the requesting user is a member of a team with access to the project |
+| `hasAccess` | boolean | Whether the requesting user has access to the project |
+| `features` | array | Features enabled for the project |
+| `team` | object \| null | First team with access to the project; use teams instead |
+| `teams` | array | Teams with access to the project |
+| `environments` | array | Environments seen in the project's events |
+| `latestRelease` | object \| null | Latest release of the project |
+| `organization` | object | Organization (detail responses only) |
+
+**Examples:**
+
+```bash
+# Change the platform
+sentry project set-platform my-org/web javascript-nextjs
 ```
 
 ### `sentry project view [<org/project>]`
