@@ -36,6 +36,7 @@ import {
   resolveOrgOnlyTarget,
   resolveOrgOptionalTarget,
   resolveProjectBoundTarget,
+  targetWithoutProject,
 } from "./resolve-target.js";
 import { applySentryUrlContext } from "./sentry-url-parser.js";
 import { setOrgProjectContext } from "./telemetry.js";
@@ -395,7 +396,8 @@ export async function resolveTraceOrgOptionalProject(
  * Resolve a parsed trace target to org + project.
  *
  * For commands like `span list` and `span view` that require both
- * org and project for API calls.
+ * org and project for API calls. `@local/<trace-id>` resolves to an empty
+ * project.
  *
  * @throws {ContextError} If org-scoped without project
  * @throws {ContextError} If auto-detection fails
@@ -425,10 +427,16 @@ export async function resolveTraceOrgProject(
       );
 
     case "org-scoped":
-      throw new ContextError("Specific project", usageHint, [
-        `Use: ${usageHint.replace(USAGE_TARGET_RE, `${parsed.org}/<project>/${parsed.traceId}`)}`,
-        `List projects: ${sentry`project list ${parsed.org}/`}`,
-      ]);
+      return {
+        traceId: parsed.traceId,
+        ...targetWithoutProject(
+          parsed.org,
+          new ContextError("Specific project", usageHint, [
+            `Use: ${usageHint.replace(USAGE_TARGET_RE, `${parsed.org}/<project>/${parsed.traceId}`)}`,
+            `List projects: ${sentry`project list ${parsed.org}/`}`,
+          ]),
+        ),
+      };
 
     case "auto-detect": {
       // resolveOrgAndProject already sets telemetry context. On a failed

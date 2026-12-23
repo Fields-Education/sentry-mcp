@@ -5,6 +5,7 @@ import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sentry } from "./app-identity.js";
 import { logger } from "./logger.js";
+import { findMakeTarget, type MakeProcess } from "./makefile.js";
 import { whichSync } from "./which.js";
 
 export type DetectedCommand = {
@@ -19,6 +20,11 @@ export type DetectedCommand = {
    * (Ruby, Go, Rust), whatever program starts it.
    */
   dsnOnly?: true;
+  /**
+   * Processes that do the same as `args`, a Makefile target that runs others
+   * side by side.
+   */
+  makeProcesses?: MakeProcess[];
 };
 
 /** Ordered list of npm script names to look for in package.json. */
@@ -36,7 +42,7 @@ const SHELL_FEATURES_RE = /^[A-Za-z_]\w*=\S|&&|\|\||[|><;$"'`]/;
 
 /** Inputs that `detectDevCommand` reads besides the filesystem. */
 export type DetectOptions = {
-  /** Env to read `VIRTUAL_ENV` and `FLASK_APP` from. Defaults to `process.env`. */
+  /** Env to read `VIRTUAL_ENV`, `FLASK_APP`, and `MAKELEVEL` from. Defaults to `process.env`. */
   env?: Record<string, string | undefined>;
   /** Platform that picks venv paths and the shell. Defaults to `process.platform`. */
   platform?: NodeJS.Platform;
@@ -57,6 +63,7 @@ export type DetectOptions = {
  * 8. Cargo.toml with a binary target (Rust)
  * 9. go.mod (Go)
  * 10. compose.yaml and the other default Compose file names (Docker Compose)
+ * 11. Makefile with a `dev` target, or another that starts a server
  *
  * Python commands run the project's virtualenv interpreter when one exists,
  * even if it is not activated (see `findPython`).
@@ -85,7 +92,8 @@ export async function detectDevCommand(
     tryRack(cwd) ??
     (await tryCargo(cwd)) ??
     (await tryGoMod(cwd)) ??
-    (await tryDockerCompose(cwd));
+    (await tryDockerCompose(cwd)) ??
+    (await tryMakefile(cwd, env));
   return result;
 }
 
@@ -804,4 +812,39 @@ async function tryDockerCompose(cwd: string): Promise<DetectedCommand | null> {
     }
   }
   return null;
+}
+
+/** The file names `make` reads by default, in its own order. */
+const MAKEFILE_NAMES = ["GNUmakefile", "makefile", "Makefile"] as const;
+
+/**
+ * Check for a Makefile with a target that starts the project. Reads only the file `make` would
+ * pick, and not the files it includes. Finds nothing inside a `make` run,
+ * which sets `MAKELEVEL`: a `dev` target that starts `sentry local` would
+ * otherwise run itself without end.
+ */
+async function tryMakefile(
+  cwd: string,
+  env: Record<string, string | undefined>,
+): Promise<DetectedCommand | null> {
+  if (env["MAKELEVEL"]) {
+    return null;
+  }
+  const filename = MAKEFILE_NAMES.find((name) => existsSync(join(cwd, name)));
+  if (!filename) {
+    return null;
+  }
+  try {
+    const found = findMakeTarget(await readFile(join(cwd, filename), "utf-8"));
+    return found
+      ? {
+          args: ["make", found.target],
+          source: `Makefile ${found.target} target`,
+          ...(found.processes && { makeProcesses: found.processes }),
+        }
+      : null;
+  } catch (error) {
+    logger.debug(`Failed to read ${filename} for target detection`, error);
+    return null;
+  }
 }

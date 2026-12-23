@@ -3,6 +3,7 @@ import { uuidv7 } from "uuidv7";
 import { logger } from "../../lib/logger.js";
 import { envelopeLookupId } from "./event-lookup.js";
 import { isLoopbackHost } from "./loopback.js";
+import { PLACEHOLDER_DSN_PATH } from "./placeholder-dsn.js";
 
 type ItemHeader = Record<string, unknown> & { type?: string };
 /** JSON-safe envelope tuple exposed to Local stream consumers. */
@@ -12,6 +13,8 @@ export type ParsedReceiverEnvelope = {
     Record<string, unknown> & { __spotlight_envelope_id: string },
     [ItemHeader, Record<string, unknown>][],
   ];
+  /** Name of the run's process that sent it, when it used the process's URL. */
+  process?: string;
 };
 /** Lazily decoded delivery with byte-exact raw access and stable identity. */
 export type ReceiverEnvelope = {
@@ -59,6 +62,9 @@ const identities = new WeakMap<ReceiverEnvelope, string>();
 const receivedTimes = new WeakMap<ReceiverEnvelope, number>();
 /** Duplicate keys of deliveries; see receiverDuplicateKey. */
 const duplicateKeys = new WeakMap<ReceiverEnvelope, string>();
+
+/** The app of a `local run` that sent each delivery, when its URL names one. */
+const senders = new WeakMap<ReceiverEnvelope, string>();
 
 /** Record a delivery's identity and the time it was received. */
 function trackDelivery(container: ReceiverEnvelope, id: string): void {
@@ -148,6 +154,16 @@ export function prepareReceiverEnvelope(container: ReceiverEnvelope): string {
 /** Return the delivery UUID independently of sender headers or parse success. */
 export function receiverEnvelopeId(container: ReceiverEnvelope): string {
   return prepareReceiverEnvelope(container);
+}
+
+/**
+ * The app that sent a delivery, from its ingest path; undefined when it came
+ * in on a path that apps share, so its sender is unknown.
+ */
+export function receiverEnvelopeSender(
+  container: ReceiverEnvelope,
+): string | undefined {
+  return senders.get(container);
 }
 
 type FramedItem = { header: ItemHeader; headerBytes: Buffer; bytes: Buffer };
@@ -287,12 +303,16 @@ function decode(
   return [{ ...header, __spotlight_envelope_id: id }, items];
 }
 
+/** What `local serve` serves on the OTLP port. */
+const OTLP_PORT_PATHS = ["/v1/traces", "/v1/logs"];
+
 function effectivePort(url: URL): string {
   return url.port || (url.protocol === "https:" ? "443" : "80");
 }
 
 /**
- * Match URLs of this receiver's own ingest and stream routes. The port comes
+ * Match URLs of this receiver's own ingest and stream routes, and of the
+ * placeholder DSN, which `local run` serves on a port of its own. The port comes
  * from the request URL (its Host header), which is direct on Local's
  * loopback-only listeners; a port-stripping proxy would make it match `:80`.
  */
@@ -304,12 +324,14 @@ function ownRouteMatcher(receiverUrl: string): (value: unknown) => boolean {
     const candidate = value.slice(value.lastIndexOf(" ") + 1);
     if (!URL.canParse(candidate)) return false;
     const url = new URL(candidate);
+    if (!isLoopbackHost(url.hostname)) return false;
+    if (url.pathname.startsWith(`${PLACEHOLDER_DSN_PATH}/`)) return true;
     return (
-      isLoopbackHost(url.hostname) &&
       effectivePort(url) === port &&
       (url.pathname === "/stream" ||
         url.pathname.startsWith("/stream/") ||
-        url.pathname.startsWith("/_local/"))
+        url.pathname.startsWith("/_local/") ||
+        OTLP_PORT_PATHS.some((path) => url.pathname.startsWith(path)))
     );
   };
 }
@@ -398,7 +420,7 @@ function withoutOwnRequests(
  * Browser and Python SDKs instrument their own POSTs to Local, and each
  * resulting span is delivered by another instrumented POST. Remove http.client
  * spans and breadcrumbs that target this receiver's loopback `/_local/`,
- * `/stream`, or `/stream/<id>` routes. Returns the body unchanged when none match, and null when
+ * `/stream`, or `/stream/<id>` routes, its OTLP port, or the placeholder DSN. Returns the body unchanged when none match, and null when
  * nothing else remains.
  */
 export function withoutOwnDeliveries(
@@ -407,7 +429,12 @@ export function withoutOwnDeliveries(
 ): Buffer | null {
   // Matching envelopes are parsed here and again by lazy decode; that costs
   // a few hundred milliseconds only for tens of thousands of spans.
-  if (!body.includes("/_local/") && !body.includes("/stream")) return body;
+  if (
+    !["/_local/", "/stream", ...OTLP_PORT_PATHS].some((path) =>
+      body.includes(path),
+    )
+  )
+    return body;
   let framed: ReturnType<typeof frame>;
   let items: (FramedItem | null)[];
   try {
@@ -534,6 +561,8 @@ export function createReceiverEnvelope(input: {
   userAgent?: string | undefined;
   /** What makes a later delivery a copy of this one; see receiverDuplicateKey. */
   duplicateKey?: string | undefined;
+  /** Name of the run's process that sent it; see {@link receiverEnvelopeSender}. */
+  process?: string | undefined;
 }): ReceiverEnvelope {
   const contentType =
     input.contentType?.split(";")[0]?.trim().toLowerCase() ||
@@ -549,7 +578,12 @@ export function createReceiverEnvelope(input: {
         attempted = true;
         try {
           const envelope = decode(input.body, id, input.userAgent);
-          if (envelope) parsed = { envelope };
+          if (envelope) {
+            parsed = {
+              envelope,
+              ...(input.process && { process: input.process }),
+            };
+          }
         } catch {
           // Malformed input remains available byte-for-byte in raw retention.
           logger.debug("Local receiver retained an undecodable envelope.");
@@ -566,6 +600,7 @@ export function createReceiverEnvelope(input: {
   };
   trackDelivery(container, id);
   if (input.duplicateKey) duplicateKeys.set(container, input.duplicateKey);
+  if (input.process) senders.set(container, input.process);
   return container;
 }
 

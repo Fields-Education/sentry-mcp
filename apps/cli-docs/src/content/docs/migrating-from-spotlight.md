@@ -82,7 +82,7 @@ keeps a `SENTRY_TRACES_SAMPLE_RATE` you already set, and adds:
 |----------|-------|
 | `PUBLIC_SENTRY_SPOTLIGHT`, `VITE_SENTRY_SPOTLIGHT`, `NUXT_PUBLIC_SENTRY_SPOTLIGHT`, `REACT_APP_SENTRY_SPOTLIGHT`, `VUE_APP_SENTRY_SPOTLIGHT`, `GATSBY_SENTRY_SPOTLIGHT` | Same URL as `SENTRY_SPOTLIGHT` |
 | `SENTRY_RELEASE` | `sentry-cli-local`, unless already set |
-| `SENTRY_DSN` | With `--session`, the session's DSN for Ruby, Go, Rust, and Elixir apps, unless already set |
+| `SENTRY_DSN` | For Node.js commands, a placeholder that sends nothing anywhere, unless already set. With `--session`, Ruby, Go, Rust, and Elixir apps get the session's DSN instead |
 
 `SENTRY_SPOTLIGHT` is `http://localhost:<port>/stream` for a plain run, as
 with Spotlight. With `--session`, it's the session's URL on the Local daemon,
@@ -90,14 +90,14 @@ such as `http://localhost:8969/stream/<id>`.
 
 It also differs from `spotlight run` in these ways:
 
-- **App output is captured as logs only with `--capture-output`.**
-  `spotlight run` always sent your app's standard output and standard error to
-  Spotlight as log events. `sentry local run` passes them through to your
-  terminal unchanged (to standard error with `--json`) and shows only what
-  the SDK sends. Add `--capture-output` to record them as logs too, such as
-  `sentry local run --capture-output -- npm run dev`. The app then writes to
-  a pipe instead of your terminal, so interactive prompts and some colors can
-  change; see [App output as logs](/commands/local/#app-output-as-logs).
+- **App output still reaches your terminal.** Like `spotlight run`,
+  `sentry local run` records each line your app writes to standard output and
+  standard error as a log, and stops once your SDK sends those lines as logs
+  itself. It also passes the lines to your terminal unchanged, where
+  `spotlight run` printed them as log events. Pass `--no-capture-output` to
+  give the app your terminal and record only what the SDK sends, such as
+  `sentry local run --no-capture-output -- npm run dev`; see
+  [App output as logs](/commands/local/#app-output-as-logs).
 - **Port 8969 may move.** When the Local daemon behind `--session` holds port
   8969, a plain `sentry local run` listens on a free port and says so. SDKs
   that read `SENTRY_SPOTLIGHT` follow it. One that hard-codes 8969 doesn't, so
@@ -105,8 +105,8 @@ It also differs from `spotlight run` in these ways:
 - **Detection order.** With no command, Spotlight looked for a Compose file
   before `package.json`. `sentry local run` checks Laravel and Rails, then
   `package.json`, then Python, Ruby, Rust, and Go projects, and Compose last;
-  see [the full list](/commands/local/#sentry-local-run). Pass the command
-  after `--` to skip detection.
+  see [Get started](/commands/local/#get-started). Pass the command after
+  `--` to skip detection.
 
 ## SDK setup
 
@@ -126,7 +126,7 @@ Change your setup when:
 - **You use `--session`.** The SDK must keep the path of the session's URL
   when it sends. Node.js and Python do. Ruby keeps only the host and port,
   so `local run --session` sets `SENTRY_DSN` for it; see
-  [Daemon-owned sessions](/commands/local/#daemon-owned-sessions).
+  [Sessions](/commands/local/#sessions).
 - **Your page isn't served from `localhost`.** See
   [Browser origins](#browser-origins).
 - **Your app runs in Docker Compose.** See [Docker](#docker).
@@ -173,7 +173,7 @@ returns one event with its raw envelope, and accepts the short ID that
 sentry local run --json -f error -f transaction -f log -f ai -- npm run dev
 ```
 
-See [Daemon-owned sessions](/commands/local/#daemon-owned-sessions) for how
+See [Sessions](/commands/local/#sessions) for how
 long sessions keep their events.
 
 ## Docker

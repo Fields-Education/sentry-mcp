@@ -21,7 +21,6 @@ const { DEFAULT_PORT, runsDetectedCommand } =
 type Flags = Parameters<typeof runsDetectedCommand>[1];
 
 const flags = (overrides: Partial<Flags> = {}): Flags => ({
-  port: DEFAULT_PORT,
   host: "localhost",
   quiet: false,
   filter: [],
@@ -72,10 +71,30 @@ describe("bare sentry local", () => {
     );
   });
 
+  test("runs a process-compose file", async () => {
+    await writeFile(join(empty, "process-compose.yaml"), "processes: {}\n");
+    const ran = await runsDetectedCommand(
+      context(empty, ["sentry", "local"]),
+      flags(),
+    );
+    expect(ran).toBe(true);
+    expect(run).toHaveBeenCalled();
+  });
+
   test("leaves the port to run when it was not set", async () => {
     await runsDetectedCommand(context(project, ["sentry", "local"]), flags());
     expect(run).toHaveBeenCalledWith(
-      expect.objectContaining({ port: undefined }),
+      expect.not.objectContaining({ port: expect.anything() }),
+    );
+  });
+
+  test("keeps an explicit --port that equals the default", async () => {
+    await runsDetectedCommand(
+      context(project, ["sentry", "local"]),
+      flags({ port: DEFAULT_PORT }),
+    );
+    expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ port: DEFAULT_PORT }),
     );
   });
 

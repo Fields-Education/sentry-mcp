@@ -25,7 +25,9 @@ import {
   test,
   vi,
 } from "vitest";
+import { receiverEnvelopeSender } from "../../../src/commands/local/receiver-ingest.js";
 import {
+  appIngestPath,
   buildApp,
   consumeSSE,
   configureExistingRetention,
@@ -492,6 +494,9 @@ describe("sentry local serve --open", () => {
       signal.trigger();
       await command;
       expectViewerHint();
+      expect(info.mock.calls.map((c) => String(c[0]))).toContainEqual(
+        expect.stringContaining("OTLP:"),
+      );
     } finally {
       signal.restore();
     }
@@ -1274,6 +1279,13 @@ describe("buildApp", () => {
         body: TEST_ENVELOPE,
       });
       expect(ingest.status).toBe(200);
+      // oxlint-disable-next-line no-await-in-loop -- posts in order into one buffer
+      const otlp = await app.request(`http://${authority}/stream/v1/traces`, {
+        method: "POST",
+        headers: { Host: authority, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      expect(otlp.status).toBe(200);
     }
     const preflight = await app.request("http://tunnel.example/stream", {
       method: "OPTIONS",
@@ -1287,6 +1299,33 @@ describe("buildApp", () => {
     expect(preflight.headers.get("access-control-allow-origin")).toBe(
       "https://myapp.local",
     );
+  });
+
+  test("records which app sent an envelope from its ingest path", async () => {
+    const { buffer } = createLocalRetentionBuffer(10);
+    const app = buildApp(buffer, { uiActions: true });
+    const path = appIngestPath("my api");
+    // PHP's transport adds `/stream`; a container uses its own hostname.
+    for (const url of [
+      `http://localhost:8969${path}`,
+      `http://localhost:8969${path}/stream`,
+      `http://host.docker.internal:8969${path}`,
+      "http://localhost:8969/stream",
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- posts in order into one buffer
+      const response = await app.request(url, {
+        method: "POST",
+        headers: {
+          Host: new URL(url).host,
+          "Content-Type": SENTRY_CONTENT_TYPE,
+        },
+        body: TEST_ENVELOPE,
+      });
+      expect(response.status).toBe(200);
+    }
+    const senders = buffer.read({ all: true }).map(receiverEnvelopeSender);
+    expect(senders.filter((sender) => sender === "my api")).toHaveLength(3);
+    expect(senders.filter((sender) => sender === undefined)).toHaveLength(1);
   });
 
   test("a receiver bound beyond loopback answers every authority it receives", async () => {
