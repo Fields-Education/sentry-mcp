@@ -71,13 +71,13 @@ describe("agent-skills", () => {
   });
 
   describe("getSharedSkills", () => {
-    test("lists each shared skill's files relative to its directory", async () => {
+    test("lists each shared skill's files under its sentry- prefixed name", async () => {
       const skill = (await getSharedSkills()).find(
         (s) => s.name === "sentry-opentelemetry",
       );
       expect(skill).toBeDefined();
-      expect(skill!.files.get("SKILL.md")).toContain(
-        "name: sentry-opentelemetry",
+      expect(skill!.files.get("SKILL.md")).toMatch(
+        /^---\nname: sentry-opentelemetry\n/,
       );
       expect(skill!.files.has("references/semantics.md")).toBe(true);
     });
@@ -169,6 +169,34 @@ describe("agent-skills", () => {
       expect(existsSync(join(skillDir, "references", "semantics.md"))).toBe(
         true,
       );
+    });
+
+    test("installs every skill under one sentry- prefix that matches its frontmatter", async () => {
+      mkdirSync(join(testDir, ".agents"), { recursive: true });
+      await installAgentSkills(testDir);
+
+      const { agentSkillBundle } =
+        await import("@sentry/mcp-core/agentSkillBundle");
+      const skillsDir = join(testDir, ".agents", "skills");
+      const installed = readdirSync(skillsDir).sort();
+      expect(installed).toEqual(
+        [
+          "sentry-cli",
+          ...agentSkillBundle.skills.map(
+            (skill) => `sentry-${skill.frontmatter.name}`,
+          ),
+        ].sort(),
+      );
+      const frontmatterNames = await Promise.all(
+        installed.map(async (dir) => {
+          const content = await readFile(
+            join(skillsDir, dir, "SKILL.md"),
+            "utf-8",
+          );
+          return /^---\nname: (.*)$/m.exec(content)?.[1];
+        }),
+      );
+      expect(frontmatterNames).toEqual(installed);
     });
 
     test("publishes every file via rename from a temp path (atomic write guard)", async () => {
