@@ -10,7 +10,7 @@ import { decodeUuidV7Timestamp } from "../../lib/hex-id.js";
 import { omitUndefined } from "../../lib/omit-undefined.js";
 import type { ParsedReceiverEnvelope } from "./envelope.js";
 import { eventIdFrom } from "./event-lookup.js";
-import { record, text, traceId } from "./event-summary.js";
+import { record, text, traceId } from "./payload-values.js";
 import {
   exceptionMessage,
   exceptionValues,
@@ -74,7 +74,8 @@ export function collectEventRecords(
         const title =
           summary.kind === "error"
             ? `${summary.errorType}: ${summary.text}`
-            : summary.text;
+            : // Its first line, as in Sentry
+              (summary.text.trim().split("\n", 1)[0] ?? "");
         return {
           id: canonicalId(
             eventIdFrom(payload) ??

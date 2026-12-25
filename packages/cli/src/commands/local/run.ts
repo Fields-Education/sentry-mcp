@@ -22,7 +22,7 @@ import {
 } from "node:child_process";
 import type { Server } from "node:http";
 import type { Writable } from "node:stream";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { isatty } from "node:tty";
 import type { Hono } from "hono";
 import type { SentryContext } from "../../context.js";
@@ -36,13 +36,15 @@ import { buildCommand } from "../../lib/command.js";
 import { detectFromEnv, SENTRY_DSN_ENV } from "../../lib/dsn/env.js";
 import { detectFromAllEnvFiles } from "../../lib/dsn/env-file.js";
 import {
-  choiceParser,
   parseBindHost,
   parseText,
   textParser,
 } from "../../lib/completion-target.js";
 import { detectAgent } from "../../lib/detect-agent.js";
-import { detectDevCommand } from "../../lib/dev-script.js";
+import {
+  detectDevCommand,
+  readComposeWithoutApp,
+} from "../../lib/dev-script.js";
 import { detectDocsContext } from "../../lib/docs-context.js";
 import {
   CliError,
@@ -54,16 +56,8 @@ import {
   VerifyFailedError,
   stringifyUnknown,
 } from "../../lib/errors.js";
+import { bold } from "../../lib/formatters/colors.js";
 import {
-  blue,
-  bold,
-  cyan,
-  green,
-  magenta,
-  yellow,
-} from "../../lib/formatters/colors.js";
-import {
-  FILTER_VALUES,
   type FilterValue,
   createReplayTracker,
   envelopeHasTelemetry,
@@ -74,7 +68,10 @@ import {
   commandArg,
   sanitize,
 } from "../../lib/formatters/local.js";
+import { setInteractivePromptsAllowed } from "../../lib/interactive-prompts.js";
 import { logger } from "../../lib/logger.js";
+import { prompt } from "../../lib/prompt.js";
+import { canShowSelectPrompt } from "../../lib/select-prompt.js";
 import { spawnFailureError } from "../../lib/spawn-failure.js";
 import { spawnUserCommand, windowsEnvKey } from "../../lib/windows-spawn.js";
 import {
@@ -83,15 +80,13 @@ import {
   wranglerSetupHint,
 } from "../../lib/wrangler.js";
 import {
-  createLocalDaemonSession,
   type LocalDaemonSession,
   leasedStreamUrl,
   processSessionUrls,
   releaseLocalDaemonSession,
   reportLocalDaemonProcesses,
-  warnMaxEnvelopesIgnoredOnJoin,
 } from "./daemon.js";
-import { startAppPort } from "./app-port.js";
+import { type AppPortForContainer, startAppPort } from "./app-port.js";
 import {
   buildApp,
   consumeSSE,
@@ -101,9 +96,10 @@ import {
   isServerRunning,
   configureExistingRetention,
   type JsonOutput,
+  LOCAL_ATTRIBUTES_FLAG,
+  LOCAL_FILTER_FLAG,
   LOCAL_FORMAT_FLAG,
   LOCAL_TAIL_OUTPUT,
-  parseFilter,
   parsePort,
   writeTailLine,
   tryListen,
@@ -127,6 +123,7 @@ import {
 import { createRecordStream } from "../../lib/record-stream.js";
 import type { LocalObservation } from "../../output-schemas/local.js";
 import {
+  type ArrivalTracker,
   createArrivalTracker,
   dsnHint,
   localDsn,
@@ -141,25 +138,43 @@ import {
 } from "./trace-links.js";
 import {
   createOutputCapture,
+  createProcessPrefixes,
   insideOutputCapture,
   type OutputCapture,
   outputCaptureEnv,
   prefixLines,
+  SETTLE_MS,
   tailShowsContainer,
 } from "./output-capture.js";
-import { readProcessCompose } from "./process-compose.js";
+import {
+  type ComposeProject,
+  type InjectedCompose,
+  injectComposeEnv,
+  parseComposeCommand,
+  readComposeProject,
+} from "./docker-compose.js";
+import {
+  formatProcessCompose,
+  hasProcessCompose,
+  NEW_FILENAME,
+  readProcessCompose,
+  writeProcessCompose,
+} from "./process-compose.js";
 import {
   type DependencyState,
   dependencyStatus,
 } from "./process-dependencies.js";
 import {
-  checkAppNames,
+  type AppFolder,
   type NamedCommand,
+  parseAppCwdFlag,
   parseAppFlag,
+  placeApps,
   SINGLE_COMMAND_NAME,
 } from "./process-names.js";
 import { defaultSessionName, parseSessionName } from "./session-name.js";
 import { startProbe } from "./readiness-probe.js";
+import { joinCommandSession } from "./command-session.js";
 import { splitSessionArgument } from "./run-session-argument.js";
 import {
   formatDetachedRun,
@@ -167,7 +182,14 @@ import {
   takeDetachedMarker,
   validateDetach,
 } from "./detached-run.js";
-import { gracefulKill } from "./stop-app.js";
+import { createPageVisitor } from "./page-visit.js";
+import { COMPOSE_STOP_GRACE_MS, gracefulKill } from "./stop-app.js";
+import {
+  appOptions,
+  findSuggestedApps,
+  type SuggestedApp,
+} from "./suggested-apps.js";
+import { addItemTypes, waitForServices } from "./verify-services.js";
 import type { LocalProcess } from "../../output-schemas/local.js";
 
 type RunFlags = {
@@ -190,6 +212,8 @@ type RunFlags = {
   readonly "allowed-origin"?: readonly string[];
   /** `--app name=command` values, one per process. */
   readonly app?: readonly NamedCommand[];
+  /** `--app-cwd name=folder` values, for apps not in a folder of their name. */
+  readonly "app-cwd"?: readonly AppFolder[];
   readonly detach: boolean;
   readonly wait: boolean;
 };
@@ -348,12 +372,10 @@ function childStdio(piped: boolean): StdioOptions {
   return piped ? ["inherit", "pipe", "pipe"] : "inherit";
 }
 
-/** Forward the wrapped app's console output without contaminating NDJSON. */
+/** Forward the wrapped app's piped output without contaminating NDJSON. */
 function forwardChildOutput(child: ChildProcess, useJson: boolean): void {
-  if (!useJson) {
-    return;
-  }
-  child.stdout?.pipe(process.stderr, { end: false });
+  // oxlint-disable-next-line sentry-cli/no-process-stdout-in-commands -- the app's own stdout, passed through
+  child.stdout?.pipe(useJson ? process.stderr : process.stdout, { end: false });
   child.stderr?.pipe(process.stderr, { end: false });
 }
 
@@ -487,15 +509,8 @@ async function startBackgroundServer({
 }
 
 /**
- * How long a tail waits for the last envelopes to come back over its stream
- * before it closes.
- */
-const TAIL_SETTLE_MS = 300;
-
-/**
  * Say that this run listens on `boundPort` because `defaultPort` is taken.
- * An SDK that hard-codes the default port sends there instead, and the
- * daemon drops traffic that isn't for a session without a word, so the
+ * An SDK that hard-codes the default port sends there instead, so the
  * notice says to use SENTRY_SPOTLIGHT.
  *
  * @param reason - Why the default port is taken, e.g. "is held by another process"
@@ -542,21 +557,12 @@ async function openEventTail({
     } catch (err) {
       if (!(freePortIfHeld && err instanceof ValidationError)) throw err;
       if (err.field === PORT_HELD_BY_DAEMON_FIELD) {
-        // The daemon's receiver only takes session traffic, and it stays up
-        // while it retains sessions, so a plain run gets its own receiver.
+        // The daemon stays up while it retains sessions, so a run that can't
+        // use one gets its own receiver.
         return {
           running: false,
-          heldNotice: (bound) => {
-            const notice = freePortNotice(
-              port,
-              bound,
-              "is held by the Local daemon",
-            );
-            // --session can't be combined with --allowed-origin.
-            return allowedOrigins?.length
-              ? notice
-              : `${notice} Add --session <name> to capture into the daemon instead.`;
-          },
+          heldNotice: (bound) =>
+            freePortNotice(port, bound, "is held by the Local daemon"),
         };
       }
       if (err.field === PORT_IN_USE_FIELD) {
@@ -654,17 +660,81 @@ export function augmentPathForNode(
   return augmented;
 }
 
+/**
+ * Offer to write a process-compose file for the apps in the project's folders,
+ * when a person is there to answer. Returns whether it did.
+ */
+async function offerProcessCompose(
+  cwd: string,
+  apps: readonly SuggestedApp[],
+): Promise<boolean> {
+  if (
+    apps.length < 2 ||
+    hasProcessCompose(cwd) ||
+    !canShowSelectPrompt() ||
+    process.env["CI"] ||
+    detectAgent()
+  ) {
+    return false;
+  }
+  const text = await formatProcessCompose(apps);
+  logger.info(
+    `Nothing in this folder says what to start, but its folders have apps:\n\n${text}`,
+  );
+  const answer = await prompt(`Write this to ${NEW_FILENAME}?`, {
+    type: "confirm",
+    initial: false,
+  });
+  // Ctrl-C gives a symbol.
+  if (answer !== true) {
+    return false;
+  }
+  await writeProcessCompose(cwd, text);
+  logger.info(
+    `Wrote ${NEW_FILENAME}. Check its commands, and give apps that use the same port different ones. Then start them with ${sentry`local run`}.`,
+  );
+  return true;
+}
+
 /** The error shown when no command was given and none was detected. */
-function autoDetectErrorMessage(): string {
+async function autoDetectErrorMessage(
+  cwd: string,
+  apps: readonly SuggestedApp[],
+): Promise<string> {
+  const compose = await readComposeWithoutApp(cwd, process.env);
+  const composeLines = compose
+    ? [
+        "",
+        `${compose.filename} only starts ready-made images: ${compose.services.join(", ")}. If your app needs them, start them first:`,
+        "  docker compose up -d",
+        `If one of them is your app: ${sentry`local run -- docker compose up`}`,
+      ]
+    : [];
+  if (apps.length > 0) {
+    return [
+      "No command provided, and nothing in this folder says what to start.",
+      ...composeLines,
+      "",
+      `Found ${apps.map(({ directory }) => `${directory}/`).join(", ")}. Check this command, then run it:`,
+      `  ${sentry`local run ${appOptions(apps, cwd)}`}`,
+      ...(apps.length > 1
+        ? [
+            "Give apps that use the same port different ones. To keep the list, put it in a process-compose.yaml.",
+          ]
+        : []),
+    ].join("\n");
+  }
   return [
     "No command provided and could not auto-detect a dev script.",
     `Usage: ${sentry`local run -- <command>`}`,
+    `Several apps: ${sentry`local run --app web='<command>' --app api='<command>'`}, or a process-compose.yaml`,
+    ...composeLines,
     "",
     "Supported auto-detection:",
     "  - process-compose.yaml (each of its processes, by name)",
     "  - artisan (Laravel: composer run dev, or php artisan serve)",
     "  - Gemfile with bin/rails (Rails: bin/dev, or bin/rails server)",
-    "  - package.json (scripts: dev, develop, serve, start)",
+    "  - package.json (scripts: dev, develop, serve, start:dev, start)",
     "  - manage.py (Django)",
     "  - a FastAPI app in app.py / main.py (uvicorn)",
     "  - a Flask app in app.py / main.py / wsgi.py (flask run)",
@@ -672,8 +742,8 @@ function autoDetectErrorMessage(): string {
     "  - FLASK_APP in a Python project (flask run)",
     "  - Gemfile with config.ru (Rack)",
     "  - Cargo.toml with a binary target (Rust)",
-    "  - go.mod (Go)",
-    "  - compose.yaml / docker-compose.yml (Docker Compose)",
+    "  - go.mod with a main package (Go)",
+    "  - compose.yaml / docker-compose.yml that builds or mounts your code (Docker Compose)",
     "  - Makefile with a dev target, or start, serve, run, ... that starts a server",
     "",
     "Python commands use the project's .venv or venv interpreter when present.",
@@ -686,14 +756,23 @@ function autoDetectErrorMessage(): string {
  * @param own - The process's own vars, over the CLI's
  * @param browserUrl - Where browser code sends. Bundlers inline it, so it
  *   should not change with every run.
+ * @param inherited - What the process gets besides its own vars
  */
-function buildChildEnv(
-  spotlightUrl: string,
-  commandSource: string,
-  cwd: string,
-  own: Record<string, string> = {},
-  browserUrl = spotlightUrl,
-): Record<string, string | undefined> {
+function buildChildEnv({
+  spotlightUrl,
+  commandSource,
+  cwd,
+  own = {},
+  browserUrl,
+  inherited,
+}: {
+  spotlightUrl: string;
+  commandSource: string;
+  cwd: string;
+  own?: Record<string, string> | undefined;
+  browserUrl: string;
+  inherited: Record<string, string | undefined>;
+}): Record<string, string | undefined> {
   const clientSpotlightVars = Object.fromEntries(
     CLIENT_SPOTLIGHT_PREFIXES.map((prefix) => [
       `${prefix}SENTRY_SPOTLIGHT`,
@@ -701,7 +780,7 @@ function buildChildEnv(
     ]),
   );
   let env: Record<string, string | undefined> = {
-    ...process.env,
+    ...inherited,
     ...own,
     ...clientSpotlightVars,
     SENTRY_SPOTLIGHT: spotlightUrl,
@@ -748,6 +827,8 @@ async function buildAppEnv({
   cwd,
   named = {},
   onEnvelope = () => {},
+  container,
+  copyTo,
 }: {
   ingestUrl: string;
   /** Reaches `ingestUrl` when the app gets no port. */
@@ -756,19 +837,39 @@ async function buildAppEnv({
   cwd: string;
   named?: Partial<NamedCommand> | undefined;
   onEnvelope?: (envelope: TraceLinkEnvelope) => void;
+  /** Set for a container, which reaches the run only through its port. */
+  container?: AppPortForContainer;
+  /** Another receiver that gets a copy of what the app sends. */
+  copyTo?: string | undefined;
 }): Promise<Pick<AppCommand, "env" | "childDsn" | "dsnBlockedBy">> {
-  const port = await startAppPort(ingestUrl, onEnvelope);
+  const port = await startAppPort(ingestUrl, onEnvelope, { container, copyTo });
+  if (container && port === undefined) {
+    throw new CliError(`can't listen on ${container.address}`);
+  }
   const appUrl =
     port === undefined
       ? undefined
-      : `${formatLocalServerUrl("127.0.0.1", port)}/stream`;
-  const env = buildChildEnv(
-    appUrl ?? ingestUrl,
+      : `${formatLocalServerUrl(container?.host ?? "127.0.0.1", port)}/stream`;
+  // Browser code can't use a container's address, and Compose recreates a
+  // container whose environment changes, so it gets the same port on loopback.
+  const browserPort =
+    !container || container.address === "127.0.0.1"
+      ? container && port
+      : await startAppPort(ingestUrl, onEnvelope, {
+          container: { ...container, address: "127.0.0.1" },
+          copyTo,
+        });
+  const env = buildChildEnv({
+    spotlightUrl: appUrl ?? ingestUrl,
     commandSource,
     cwd,
-    named.env,
-    ingestUrl,
-  );
+    own: named.env,
+    browserUrl:
+      browserPort === undefined
+        ? ingestUrl
+        : `${formatLocalServerUrl("localhost", browserPort)}/stream`,
+    inherited: container ? {} : process.env,
+  });
   const dsnBlockedBy = dsnBlocker(env, named.dsnFile);
   const ownDsn = appUrl ? localDsn(appUrl) : sessionDsn;
   const directory = named.cwd ?? cwd;
@@ -785,6 +886,31 @@ async function buildAppEnv({
   const childDsn = dsnBlockedBy ? undefined : ownDsn;
   if (childDsn) env["SENTRY_DSN"] = childDsn;
   return { env, childDsn, dsnBlockedBy };
+}
+
+/** Give each service of a Compose project a port of its own on the run. */
+async function startCompose(
+  project: ComposeProject,
+  ingestUrlOf: (service: string) => string,
+  cwd: string,
+  onEnvelope?: (service: string, envelope: TraceLinkEnvelope) => void,
+  copyTo?: string,
+): Promise<(InjectedCompose & Pick<AppCommand, "dsnBlockedBy">) | undefined> {
+  let dsnBlockedBy: string | undefined;
+  const injected = await injectComposeEnv(project, async (service) => {
+    const app = await buildAppEnv({
+      ingestUrl: ingestUrlOf(service.name),
+      commandSource: "",
+      cwd,
+      named: service,
+      container: project.portFor(service.name),
+      onEnvelope: (envelope) => onEnvelope?.(service.name, envelope),
+      copyTo,
+    });
+    dsnBlockedBy ??= app.dsnBlockedBy;
+    return app.env;
+  });
+  return injected && { ...injected, dsnBlockedBy };
 }
 
 /** Whitespace, which a quoted shell command has and a lone argument rarely does. */
@@ -811,21 +937,29 @@ type ResolvedCommands = {
   shellCommands?: readonly NamedCommand[] | undefined;
 };
 
-/** Take the commands from --app or after --, or else detect them in `cwd`. */
+/**
+ * Take the commands from --app or after --, or else detect them in `cwd`.
+ * Undefined when the user took the offer of a process-compose file to check.
+ */
 async function resolveCommands(
   apps: readonly NamedCommand[],
   stripped: string[],
-  { cwd, verify }: { cwd: string; verify: boolean },
-): Promise<ResolvedCommands> {
+  {
+    cwd,
+    folders,
+    verify,
+  }: { cwd: string; folders: readonly AppFolder[]; verify: boolean },
+): Promise<ResolvedCommands | undefined> {
   const given = { args: stripped, commandSource: "" };
-  if (apps.length > 0) {
+  const placed = placeApps(apps, folders, cwd);
+  if (placed.length > 0) {
     if (stripped.length > 0) {
       throw new ValidationError(
         "Pass commands with --app or after --, not both.",
         "app",
       );
     }
-    return { ...given, shellCommands: checkAppNames(apps) };
+    return { ...given, shellCommands: placed };
   }
   if (stripped.length > 0) {
     return { ...given, shellCommands: splitAppCommands(stripped) };
@@ -846,7 +980,14 @@ async function resolveCommands(
   }
   const detected = await detectDevCommand(cwd);
   if (!detected) {
-    throw new ValidationError(autoDetectErrorMessage(), "command.missing");
+    const apps = await findSuggestedApps(cwd);
+    if (await offerProcessCompose(cwd, apps)) {
+      return undefined;
+    }
+    throw new ValidationError(
+      await autoDetectErrorMessage(cwd, apps),
+      "command.missing",
+    );
   }
   // --verify wants a trace across several processes, but only the first
   // telemetry of one, so there make starts them all, as `make dev` would.
@@ -890,22 +1031,14 @@ export const runCommand = buildCommand({
       "stay on your machine. To send them to Sentry too, set SENTRY_DSN in\n" +
       "the environment.\n\n" +
       "Each line the app prints also becomes a log, until the app sends its\n" +
-      "own logs to Sentry. Pass --no-capture-output to turn that off and give\n" +
-      "the app its terminal back.\n\n" +
-      "Use --verify to check your setup, --app to start several apps\n" +
-      "together, --session to keep events after the app exits, and --open to\n" +
-      "see them in the browser.\n\n" +
+      "own logs to Sentry.\n\n" +
+      "Events stay in a session for three hours after the app exits.\n\n" +
       "One word before -- or with --app is short for --session: 'local run\n" +
-      "web -- npm run dev' runs in the session web. A word that isn't only\n" +
-      "letters, numbers, hyphens, underscores and dots, such as ./dev.sh, is\n" +
-      "the command, and so is one with an option after --.\n\n" +
-      "Use --detach to leave the run in the background once its processes have\n" +
-      "started, or --wait once they are ready: each runs and passes its\n" +
-      "readiness_probe, if it has one, or has exited with success. The run is\n" +
-      "then in a session, named after the directory without --session.\n" +
-      "'sentry local session close' stops it.\n\n" +
-      "Use --json to stream JSON records to stdout. The app's output is then\n" +
-      "part of that stream, as log records, and not printed.",
+      "web -- npm run dev' runs in the session web. A word with other\n" +
+      "characters than letters, numbers, hyphens, underscores and dots, such\n" +
+      "as ./dev.sh, is the command, and so is one with an option after --.\n\n" +
+      "'sentry local session close' stops a detached run.\n\n" +
+      "With --json, the app's output is in the JSON stream, as log records.",
     examples: [
       {
         description: "Run a Node.js dev server with the local server enabled",
@@ -923,8 +1056,11 @@ export const runCommand = buildCommand({
           "local session list --json",
           "local session view web --json",
           "local session retention web --max-envelopes 2000",
-          "local event list web --json",
-          "local event view web <event-id> --json",
+          "issue list @local/web --json",
+          "issue view @local/<issue-id> --json",
+          "trace list @local/web --json",
+          "trace view @local/<trace-id> --json",
+          "log list @local/web --json",
           "local envelope list web --json",
           "local envelope view web <envelope-id> --json",
           "local session reset web",
@@ -951,7 +1087,7 @@ export const runCommand = buildCommand({
           "Start the project's processes in the background, wait until they are ready, then read their logs and stop them",
         run: [
           "local run --wait --timeout 60 --session app",
-          "local log list app",
+          "local tail app --once",
           "local session close app",
         ],
       },
@@ -997,14 +1133,7 @@ export const runCommand = buildCommand({
         brief: "Hostname for the local server",
         default: "localhost",
       },
-      filter: {
-        kind: "parsed",
-        parse: choiceParser(FILTER_VALUES, parseFilter),
-        brief:
-          "Only show items of this type (repeatable: error, transaction, log, ai)",
-        variadic: true,
-        optional: true,
-      },
+      filter: LOCAL_FILTER_FLAG,
       verify: {
         kind: "boolean",
         brief:
@@ -1019,12 +1148,7 @@ export const runCommand = buildCommand({
         default: "0",
       },
       format: LOCAL_FORMAT_FLAG,
-      attributes: {
-        kind: "boolean",
-        brief:
-          "Also show SDK attributes, under each transaction, span and log or in JSON",
-        default: false,
-      },
+      attributes: LOCAL_ATTRIBUTES_FLAG,
       open: {
         kind: "boolean",
         brief: "Open Sentry Local UI in the browser",
@@ -1043,7 +1167,16 @@ export const runCommand = buildCommand({
         parse: textParser(parseAppFlag),
         placeholder: "name=command",
         brief:
-          "Start a named app through the shell, as in --app web='npm run dev' (repeatable)",
+          "Start a named app through the shell, as in --app web='npm run dev' (repeatable). It runs in the folder with its name, if there is one; web@root runs in the current folder",
+        variadic: true,
+        optional: true,
+      },
+      "app-cwd": {
+        kind: "parsed",
+        parse: textParser(parseAppCwdFlag),
+        placeholder: "name=folder",
+        brief:
+          "Folder that a named app runs in, as in --app-cwd api=services/api (repeatable)",
         variadic: true,
         optional: true,
       },
@@ -1051,7 +1184,7 @@ export const runCommand = buildCommand({
         kind: "parsed",
         parse: parseSessionName,
         brief:
-          "Capture into the open daemon session with this name, or create one",
+          "Capture into the open session with this name, or create one (default: the directory name)",
         optional: true,
       },
       detach: {
@@ -1100,6 +1233,7 @@ export const runCommand = buildCommand({
     // `-F json` is the hidden spelling of `--json` from before it existed.
     if (flags.format === "json") {
       flags.json = true;
+      setInteractivePromptsAllowed(false);
     }
     if (flags.open && flags.verify) {
       throw new ValidationError("--open cannot be used with --verify.", "open");
@@ -1118,21 +1252,28 @@ export const runCommand = buildCommand({
     validateSessionHost(flags.session, flags.host);
 
     const stripped = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
-    const { args, commandSource, shellCommands } = await resolveCommands(
-      flags.app ?? [],
-      stripped,
-      {
-        cwd: this.cwd,
-        verify: flags.verify,
-      },
-    );
+    const resolved = await resolveCommands(flags.app ?? [], stripped, {
+      cwd: this.cwd,
+      folders: flags["app-cwd"] ?? [],
+      verify: flags.verify,
+    });
+    if (!resolved) {
+      return;
+    }
+    const { args, commandSource, shellCommands } = resolved;
+    const composeProject = shellCommands
+      ? undefined
+      : await readComposeProject(args, this.cwd);
     // A background run has no terminal to warn on, so the run that starts it does.
     if (!inBackground) {
-      await warnReplacedDsns(shellCommands ?? [{}], this.cwd);
+      await warnReplacedDsns(
+        composeProject?.services ?? shellCommands ?? [{}],
+        this.cwd,
+      );
     }
     if (detach) {
       const exitCode = yield* runDetached({
-        apps: flags.app ?? [],
+        apps: flags.app?.length ? (shellCommands ?? []) : [],
         command: stripped,
         expected: shellCommands ?? [{ name: SINGLE_COMMAND_NAME }],
         label: flags.session || defaultSessionName(this.cwd),
@@ -1156,13 +1297,12 @@ export const runCommand = buildCommand({
       flags.session === undefined &&
       (!shellCommands || single)
     ) {
-      yield* runWithVerify(
-        single ? [single.command] : args,
-        flags,
-        single?.cwd ?? this.cwd,
+      yield* runWithVerify(single ? [single.command] : args, flags, {
+        cwd: single?.cwd ?? this.cwd,
         commandSource,
-        single,
-      );
+        named: single,
+        composeProject,
+      });
       return;
     }
 
@@ -1185,6 +1325,13 @@ export const runCommand = buildCommand({
       ? createTraceLinkTracker({ since: runStart })
       : undefined;
     const arrivals = createArrivalTracker(runStart);
+    // What each app sent, so --verify visits only the page of a silent one.
+    const sent = new Map<string, ArrivalTracker>();
+    const noteSender = (name: string, envelope: TraceLinkEnvelope) => {
+      const tracker = sent.get(name) ?? createArrivalTracker(runStart);
+      sent.set(name, tracker);
+      tracker.add(envelope);
+    };
     const verifyState: {
       link?: TraceLink | undefined;
       stop?: () => void;
@@ -1231,27 +1378,27 @@ export const runCommand = buildCommand({
       restart?: (name: string) => void;
       stop?: () => void;
     } = {};
-    const sessionName = flags.session;
-    const tail = sessionName
+    const joined = await joinCommandSession(flags, this.cwd);
+    const tail = joined
       ? await (async () => {
-          const session = await createLocalDaemonSession({
-            maxEnvelopes: flags["max-envelopes"],
-            cwd: this.cwd,
-            host: flags.host,
-            label: sessionName,
-            port: flags.port,
-            reuse: true,
-          });
-          if (session.reused) {
+          if (joined.reused) {
             logger.info(
-              `Joining open session ${bold(session.label)} (${session.id})`,
+              `Joining open session ${bold(joined.label)} (${joined.id})`,
+            );
+          } else if (!flags.session) {
+            logger.info(
+              `Session ${bold(joined.label)} (${joined.id}). See its events later with ${sentry`local tail ${commandArg(joined.label)}`}.`,
             );
           }
-          warnMaxEnvelopesIgnoredOnJoin(session, flags["max-envelopes"]);
-          daemonSession = session;
-          daemonSessionId = session.id;
-          daemonIngestUrl = session.ingestUrl;
-          daemonStreamUrl = session.streamUrl;
+          if (joined.otherServer) {
+            logger.info(
+              `Your app's events also go to the server at ${bold(joined.otherServer)}.`,
+            );
+          }
+          daemonSession = joined;
+          daemonSessionId = joined.id;
+          daemonIngestUrl = joined.ingestUrl;
+          daemonStreamUrl = joined.streamUrl;
           try {
             return attachToExistingServer({
               activeFilters,
@@ -1264,8 +1411,8 @@ export const runCommand = buildCommand({
                 ? () => processControl.stop?.()
                 : undefined,
               showAttributes: flags.attributes,
-              streamUrl: leasedStreamUrl(session),
-              url: new URL(session.streamUrl).origin,
+              streamUrl: leasedStreamUrl(joined),
+              url: new URL(joined.streamUrl).origin,
               output,
             });
           } catch (err) {
@@ -1290,6 +1437,7 @@ export const runCommand = buildCommand({
     // DSN, and whether the app is a Worker.
     let dsnBlockedBy: string | undefined;
     let worker = false;
+    let compose: Awaited<ReturnType<typeof startCompose>>;
     // Whether the daemon takes this run's process states, for restarts.
     let reportsProcesses = false;
     const runPid = inBackground ? process.pid : undefined;
@@ -1301,7 +1449,7 @@ export const runCommand = buildCommand({
       await openLocalUiIfRequested(flags.open, viewerStreamUrl);
 
       spotlightUrl = daemonIngestUrl ?? `${url}/stream`;
-      // In a session, an app's URL names its process for `local log list`.
+      // In a session, an app's URL names its process for `-q process:<name>`.
       const urlsFor = (name: string) =>
         daemonSession
           ? processSessionUrls(daemonSession, name)
@@ -1340,6 +1488,7 @@ export const runCommand = buildCommand({
         );
       }
       reportsProcesses = reported === "reported";
+      const copyTo = joined?.otherServer && `${joined.otherServer}/stream`;
       /** Where an app sends, and its environment. */
       const envFor = async (name: string, own?: NamedCommand) => {
         const { ingestUrl, dsn } = urlsFor(name);
@@ -1349,7 +1498,11 @@ export const runCommand = buildCommand({
           commandSource,
           cwd: this.cwd,
           named: own,
-          onEnvelope: (envelope) => captures.get(name)?.observe(envelope),
+          onEnvelope: (envelope) => {
+            captures.get(name)?.observe(envelope);
+            noteSender(name, envelope);
+          },
+          copyTo,
         });
         if (captureOutput) {
           // In JSON mode the app's output reaches no terminal.
@@ -1383,26 +1536,40 @@ export const runCommand = buildCommand({
           logger.info(wranglerInjectedMessage());
           worker = true;
         }
+        compose =
+          composeProject &&
+          (await startCompose(
+            composeProject,
+            (service) => urlsFor(service).ingestUrl,
+            this.cwd,
+            noteSender,
+            copyTo,
+          ));
         apps = [
           {
             name: SINGLE_COMMAND_NAME,
-            args: wrangler.args,
+            args: compose?.args ?? wrangler.args,
             shell: false,
             cwd: this.cwd,
             ...app,
+            env: { ...app.env, ...compose?.env },
             endsRun: "always",
+            stopGraceMs: parseComposeCommand(args) && COMPOSE_STOP_GRACE_MS,
           },
         ];
       }
       for (const app of apps) {
         const after = app.named?.dependsOn?.map(({ name }) => name) ?? [];
+        const folder = relative(this.cwd, app.cwd);
         logger.info(
           shellCommands
-            ? `Starting ${bold(app.name)}${after.length > 0 ? ` after ${after.join(", ")}` : ""}: ${app.args.join(" ")}`
+            ? `Starting ${bold(app.name)}${folder && ` in ${folder}${sep}`}${after.length > 0 ? ` after ${after.join(", ")}` : ""}: ${app.args.join(" ")}`
             : `Starting: ${bold(app.args.join(" "))}`,
         );
       }
-      dsnBlockedBy = apps.find((app) => app.dsnBlockedBy)?.dsnBlockedBy;
+      dsnBlockedBy = compose
+        ? compose.dsnBlockedBy
+        : apps.find((app) => app.dsnBlockedBy)?.dsnBlockedBy;
       const anyDsn = apps.some((app) => app.childDsn);
       logger.info(
         daemonSessionId
@@ -1410,6 +1577,7 @@ export const runCommand = buildCommand({
           : `Receiving events at ${spotlightUrl}`,
       );
     } catch (err) {
+      await compose?.cleanup();
       await tail.cleanup();
       await releaseSession(true);
       throw err;
@@ -1427,11 +1595,8 @@ export const runCommand = buildCommand({
     // names before each line, as foreman shows them, but only when this run
     // reads their output anyway: --no-capture-output leaves each app its
     // terminal.
-    const nameWidth = Math.max(...apps.map(({ name }) => name.length));
-    const outputFor = (
-      name: string,
-      index: number,
-    ): ProcessOutput | undefined => {
+    const prefixFor = createProcessPrefixes(apps.map(({ name }) => name));
+    const outputFor = (name: string): ProcessOutput | undefined => {
       if (!piped || inBackground || (useJson && captureOutput)) {
         return;
       }
@@ -1440,18 +1605,17 @@ export const runCommand = buildCommand({
       if (apps.length === 1) {
         return { stdout, stderr: process.stderr };
       }
-      const color = PREFIX_COLORS[index % PREFIX_COLORS.length] ?? cyan;
-      const prefix = `${color(name.padEnd(nameWidth))} | `;
+      const prefix = prefixFor(name);
       return {
         stdout: prefixLines(stdout, prefix),
         stderr: prefixLines(process.stderr, prefix),
       };
     };
-    const procs: RunProcess[] = apps.map((app, index) => ({
+    const procs: RunProcess[] = apps.map((app) => ({
       app,
       state: "starting",
       restarts: 0,
-      output: outputFor(app.name, index),
+      output: outputFor(app.name),
       capture: captureOutput
         ? createOutputCapture({
             ingestUrl: app.captureUrl,
@@ -1465,6 +1629,16 @@ export const runCommand = buildCommand({
         captures.set(app.name, capture);
       }
     }
+
+    const pages = flags.verify
+      ? createPageVisitor({
+          ownUrls: [
+            spotlightUrl,
+            ...apps.map(({ env }) => env["SENTRY_SPOTLIGHT"]),
+          ],
+          hasSent: (name) => sent.get(name)?.telemetry === true,
+        })
+      : undefined;
 
     // Set once the run ends; a process that exits after that is being
     // stopped with the rest.
@@ -1491,6 +1665,7 @@ export const runCommand = buildCommand({
     });
     // An app that never started leaves no telemetry worth keeping.
     let spawnFailed = false;
+    const crashReports: Promise<void>[] = [];
 
     // Reports go out in order, so the daemon ends with the latest state.
     let reporting = Promise.resolve();
@@ -1527,6 +1702,15 @@ export const runCommand = buildCommand({
       reportProcesses();
       const { endsRun, name } = proc.app;
       const failed = processFailed(proc);
+      if (failed && proc.capture && !stopping() && !proc.gaveUp) {
+        crashReports.push(
+          proc.capture.recordCrash(
+            exit.signal
+              ? `was killed by ${exit.signal}`
+              : `exited with code ${exit.code}`,
+          ),
+        );
+      }
       if (
         (proc.restarts === 0 &&
           (endsRun === "always" || (endsRun === "failure" && failed))) ||
@@ -1604,11 +1788,15 @@ export const runCommand = buildCommand({
       proc.state = "running";
       proc.startedAt = Date.now();
       proc.exit = undefined;
+      proc.gaveUp = false;
       if (proc.capture) {
         proc.capture.attach(child, proc.output);
       } else if (proc.output) {
         child.stdout?.pipe(proc.output.stdout, { end: false });
         child.stderr?.pipe(proc.output.stderr, { end: false });
+      }
+      if (!compose) {
+        pages?.watch(app.name, child);
       }
       child.on("close", (code, signal) =>
         onExit(proc, child, { code, signal }),
@@ -1648,6 +1836,7 @@ export const runCommand = buildCommand({
           logger.warn(
             `Stopping ${bold(name)} after ${waited}s: its readiness_probe failed ${probe.failureThreshold} times in a row (${failure}). If it needs more time, raise failure_threshold or initial_delay_seconds.`,
           );
+          proc.gaveUp = true;
           void gracefulKill(child, ownGroup);
         },
       });
@@ -1721,7 +1910,7 @@ export const runCommand = buildCommand({
       reportProcesses();
       logger.info(`Restarting ${bold(proc.app.name)}…`);
       if (proc.child) {
-        await gracefulKill(proc.child, ownGroup);
+        await gracefulKill(proc.child, ownGroup, proc.app.stopGraceMs);
       }
       proc.forwarder?.dispose();
       // oxlint-disable-next-line typescript/no-unnecessary-condition -- the run can end while the stop is awaited; TS keeps the earlier narrowing
@@ -1757,6 +1946,11 @@ export const runCommand = buildCommand({
     };
 
     startDue();
+    for (const { name, page, sources } of composeProject?.services ?? []) {
+      if (page && sources.length > 0) {
+        pages?.visit(name, page);
+      }
+    }
     processControl.restart = (name) => {
       const proc = procs.find(({ app }) => app.name === name);
       if (proc) {
@@ -1765,8 +1959,8 @@ export const runCommand = buildCommand({
     };
     const stopApps = () =>
       Promise.all(
-        procs.flatMap(({ child }) =>
-          child ? [gracefulKill(child, ownGroup)] : [],
+        procs.flatMap(({ app, child }) =>
+          child ? [gracefulKill(child, ownGroup, app.stopGraceMs)] : [],
         ),
       );
 
@@ -1840,6 +2034,7 @@ export const runCommand = buildCommand({
       exit = yield* records.until(runEnded);
     } finally {
       ended = true;
+      pages?.stop();
       for (const { stopProbe } of procs) {
         stopProbe?.();
       }
@@ -1860,6 +2055,7 @@ export const runCommand = buildCommand({
       ) {
         await stopApps();
       }
+      await compose?.cleanup();
       for (const { forwarder } of procs) {
         forwarder?.dispose();
       }
@@ -1870,6 +2066,7 @@ export const runCommand = buildCommand({
       await Promise.all(
         procs.flatMap(({ capture }) => (capture ? [capture.close()] : [])),
       );
+      await Promise.all(crashReports);
       // A line a process left open still gets its name.
       for (const { output } of procs) {
         if (apps.length > 1) {
@@ -1881,7 +2078,7 @@ export const runCommand = buildCommand({
       // network; give it a moment before the stream is closed, also so a
       // run doesn't say it got nothing while its last events are on the way.
       if ((captureOutput && useJson) || !(traceLinks || arrivals.telemetry)) {
-        await new Promise((resolve) => setTimeout(resolve, TAIL_SETTLE_MS));
+        await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
       }
       await tail.cleanup();
       await releaseSession(spawnFailed);
@@ -1904,6 +2101,7 @@ export const runCommand = buildCommand({
           housekeeping: arrivals.housekeeping,
           worker,
           dsnBlockedBy,
+          bridgeAddress: compose && composeProject?.bridgeAddress,
           session: daemonSession?.label,
           workerHint: `A Worker sends nothing until it handles a request. ${wranglerSetupHint()}`,
           agent: detectAgent() !== undefined,
@@ -1916,7 +2114,7 @@ export const runCommand = buildCommand({
         traceLinks,
         timeout: interruptState.timedOut ? timeout : undefined,
         exitCode,
-        session: flags.session,
+        session: daemonSession?.label,
       });
       return;
     }
@@ -1963,6 +2161,8 @@ type AppCommand = {
   endsRun: NonNullable<NamedCommand["endsRun"]>;
   /** The shell command it came from, with its dependencies and probe. */
   named?: NamedCommand;
+  /** How long it gets to stop, when it needs more than most. */
+  stopGraceMs?: number | undefined;
 };
 
 /** The error for an app that could not start, naming its shell if it has one. */
@@ -1991,15 +2191,14 @@ type RunProcess = {
   restarts: number;
   /** How it last ended on its own; a restart's stop doesn't count. */
   exit?: ChildExit | undefined;
+  /** Whether the run stopped it, because its readiness probe kept failing. */
+  gaveUp?: boolean;
   /** Whether its last readiness check passed. */
   ready?: boolean;
   stopProbe?: (() => void) | undefined;
   output: ProcessOutput | undefined;
   capture: OutputCapture | undefined;
 };
-
-/** Colors of the names before each line, in command order. */
-const PREFIX_COLORS = [cyan, magenta, yellow, green, blue];
 
 /** A process as the run reports it to the daemon. */
 function describeProcess(proc: RunProcess): LocalProcess {
@@ -2147,7 +2346,7 @@ function reportTraceVerification({
   traceLinks: TraceLinkTracker;
   timeout: number | undefined;
   exitCode: number;
-  /** The session label, or undefined for a run of several apps. */
+  /** The session label, or undefined for a run with its own receiver. */
   session: string | undefined;
 }): void {
   if (link) {
@@ -2175,7 +2374,7 @@ function reportTraceVerification({
   } else if (traces > 0) {
     note = `spans from ${traces === 1 ? "1 trace" : `${traces} traces`} arrived${where}, but no service continued another's trace. Add the API's origin to the browser's tracePropagationTargets and allow the sentry-trace and baggage headers in the API's CORS settings`;
   } else {
-    note = `no spans arrived${where}. Turn on tracing in each service${session === undefined ? "" : `, run each one with --session ${session}`}, and send a request that crosses them`;
+    note = `no spans arrived${where}. Turn on tracing in each service${session === undefined ? "" : `, run any others with --session ${session}`}, and send a request that crosses them`;
   }
   throw new VerifyFailedError(
     timeout === undefined
@@ -2230,10 +2429,18 @@ async function listenForVerify(
 async function* runWithVerify(
   args: string[],
   flags: RunFlags,
-  cwd: string,
-  commandSource: string,
-  /** The named command that `args` holds as one shell command line, if any. */
-  named?: NamedCommand,
+  {
+    cwd,
+    commandSource,
+    named,
+    composeProject,
+  }: {
+    cwd: string;
+    commandSource: string;
+    /** The named command that `args` holds as one shell command line, if any. */
+    named: NamedCommand | undefined;
+    composeProject: ComposeProject | undefined;
+  },
 ): AsyncGenerator<never, void, unknown> {
   const shell = named ? (named.shell ?? true) : false;
   const retention = createLocalRetentionBuffer(flags["max-envelopes"]);
@@ -2266,14 +2473,10 @@ async function* runWithVerify(
         resolveEnvelope();
         return;
       }
-      for (const [{ type }] of container.getParsedEnvelope()?.envelope[1] ??
-        []) {
-        // Item types are untrusted input that ends up in the terminal.
-        const safeType = type ? sanitize(type).trim() : "";
-        if (safeType) {
-          uncountedTypes.add(safeType);
-        }
-      }
+      addItemTypes(
+        uncountedTypes,
+        container.getParsedEnvelope()?.envelope[1] ?? [],
+      );
     });
   });
   const connectedNote = (): string | undefined => {
@@ -2302,25 +2505,66 @@ async function* runWithVerify(
     logger.info(wranglerInjectedMessage());
   }
 
+  const services =
+    composeProject &&
+    (await waitForServices(composeProject, activeFilters, cwd));
+  const compose =
+    composeProject &&
+    (await startCompose(
+      composeProject,
+      () => spotlightUrl,
+      cwd,
+      services?.observe,
+    ));
+  // The services to hear from. Without any, the first event of the run counts.
+  const awaited =
+    compose && services && services.names.length > 0 ? services : undefined;
+  if (awaited) {
+    logger.info(`Waiting for an event from ${awaited.names.join(", ")}`);
+  } else if (compose) {
+    logger.info(
+      "No service with your code mentions Sentry or OpenTelemetry, so any event counts",
+    );
+  }
+
+  const pages = createPageVisitor({
+    ownUrls: [spotlightUrl, childEnv["SENTRY_SPOTLIGHT"]],
+    hasSent: (app) => awaited?.missing().includes(app) === false,
+  });
   let child: ChildProcess;
   const useJson = flags.json;
+  // Compose prints the ports of its containers, not those they get here.
+  const piped = useJson || (flags["capture-output"] && !compose);
   // The shell passes no signal on, so its app gets its own group to stop.
   const ownGroup = shell
     ? process.platform !== "win32"
     : startsOwnProcessGroup();
   try {
-    const [cmd = "", ...cmdArgs] = wrangler.args;
+    const [cmd = "", ...cmdArgs] = compose?.args ?? wrangler.args;
     const options = {
       cwd,
-      env: childEnv,
-      stdio: childStdio(useJson),
+      env: {
+        ...childEnv,
+        ...compose?.env,
+        ...(piped && outputCaptureEnv(childEnv, !useJson && isatty(1))),
+      },
+      stdio: childStdio(piped),
       detached: ownGroup,
     };
     child = shell
       ? spawn(cmd, [], { ...options, shell })
       : spawnUserCommand(cmd, cmdArgs, { ...options, resolveCwd: cwd });
     forwardChildOutput(child, useJson);
+    if (!compose) {
+      pages.watch(SINGLE_COMMAND_NAME, child);
+    }
+    for (const { name, page } of composeProject?.services ?? []) {
+      if (page && awaited?.names.includes(name)) {
+        pages.visit(name, page);
+      }
+    }
   } catch (err) {
+    await compose?.cleanup();
     await shutdownServer(server);
     throw appSpawnError({ args: wrangler.args, shell, cwd }, err);
   }
@@ -2369,7 +2613,9 @@ async function* runWithVerify(
     | { kind: "exited"; code: number }
     | { kind: "timeout" }
   >[] = [
-    envelopeReceived.then(() => ({ kind: "envelope" as const })),
+    (awaited?.done ?? envelopeReceived).then(() => ({
+      kind: "envelope" as const,
+    })),
     childExited,
   ];
 
@@ -2397,10 +2643,19 @@ async function* runWithVerify(
     }
   }
 
+  pages.stop();
+  // Before the stop: what a service sends while it shuts down came too late.
+  const progress = awaited?.progress() ?? "";
+  const pageHint = pages.hint(awaited?.missing() ?? [SINGLE_COMMAND_NAME]);
   // Clean up — keep signal handlers active during graceful kill
   try {
-    await gracefulKill(child, ownGroup);
+    await gracefulKill(
+      child,
+      ownGroup,
+      parseComposeCommand(args) && COMPOSE_STOP_GRACE_MS,
+    );
   } finally {
+    await compose?.cleanup();
     if (subscriptionId) {
       buffer.unsubscribe(subscriptionId);
     }
@@ -2418,15 +2673,32 @@ async function* runWithVerify(
     return;
   }
 
+  if (awaited?.skippedNote) {
+    logger.info(awaited.skippedNote);
+  }
   switch (outcome.kind) {
     case "envelope": {
       logger.info(
-        "Setup verified — your app is sending events to Sentry Local",
+        awaited
+          ? `Setup verified — ${progress} to Sentry Local`
+          : "Setup verified — your app is sending events to Sentry Local",
       );
       return;
     }
     case "timeout": {
       const connected = connectedNote();
+      if (pageHint && (awaited || !(connected || wrangler.injected))) {
+        logger.warn(pageHint);
+      }
+      if (awaited) {
+        // The hint about the DSN is for a run where no SDK got through.
+        if (progress.startsWith("nothing")) {
+          logger.warn(dsnHint(compose?.dsnBlockedBy));
+        }
+        throw new VerifyFailedError(
+          `Verification timed out after ${verifyTimeout}s: ${progress}`,
+        );
+      }
       if (connected) {
         // The SDK reached this receiver, so the DSN and port hints don't apply.
         throw new VerifyFailedError(
@@ -2438,7 +2710,7 @@ async function* runWithVerify(
           `A Worker sends nothing until it handles a request, so send one to it while --verify waits. ${wranglerSetupHint()}`,
         );
       } else {
-        logger.warn(dsnHint(dsnBlockedBy));
+        logger.warn(dsnHint(compose ? compose.dsnBlockedBy : dsnBlockedBy));
       }
       if (fellBack) {
         // An SDK that ignores SENTRY_SPOTLIGHT still sends to the busy default
@@ -2456,7 +2728,7 @@ async function* runWithVerify(
         throw appSpawnError({ args: wrangler.args, shell, cwd }, spawnError);
       }
       if (outcome.code === 0) {
-        const connected = connectedNote();
+        const connected = progress || connectedNote();
         throw new VerifyFailedError(
           connected
             ? `Process exited before verifying: ${connected}`

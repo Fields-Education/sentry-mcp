@@ -7,14 +7,17 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   CAPTURED_OUTPUT_SDK_NAME,
+  capturedLines,
   CAPTURING_OUTPUT_ENV,
   cleanLine,
   createLineSplitter,
   createOutputCapture,
+  createProcessPrefixes,
   FLUSH_INTERVAL_MS,
   logRepeatsLine,
   MAX_BATCH_BYTES,
   MAX_BATCH_LINES,
+  MAX_CRASH_LINES,
   MAX_PENDING_LINES,
   MAX_RECENT_LINES,
   normalizeForMatch,
@@ -22,6 +25,7 @@ import {
   prefixLines,
   tailShowsEnvelope,
 } from "../../../src/commands/local/output-capture.js";
+import { stripAnsi } from "../../../src/lib/formatters/strip-ansi.js";
 import { logger } from "../../../src/lib/logger.js";
 
 type LogItem = {
@@ -414,6 +418,98 @@ describe("createOutputCapture", () => {
   });
 });
 
+describe("recordCrash", () => {
+  const errorEnvelope = (event: object) =>
+    [{ sdk: { name: "sentry.python" } }, [[{ type: "event" }, event]]] as const;
+  const unhandled = errorEnvelope({
+    exception: { values: [{ type: "E", mechanism: { handled: false } }] },
+  });
+
+  /** The text of the errors sent for a crash after `steps`. */
+  async function crashes(
+    steps: (capture: ReturnType<typeof createOutputCapture>) => void,
+    { name = "web", clock = { ms: 60_000 } } = {},
+  ): Promise<string[]> {
+    const sent: string[] = [];
+    const capture = createOutputCapture({
+      ingestUrl: "http://localhost:8969/stream",
+      commandLine: "node app.js",
+      name,
+      now: () => clock.ms,
+      send: async (body) => {
+        sent.push(body);
+      },
+    });
+    steps(capture);
+    await Promise.all([
+      capture.recordCrash("exited with code 1"),
+      capture.close(),
+    ]);
+    return sent
+      .map((body) => body.split("\n").map((line) => JSON.parse(line || "null")))
+      .filter(([, item]) => item.type === "event")
+      .map(([, , event]) => event.logentry.formatted as string);
+  }
+
+  test("names the error and keeps the output as printed", async () => {
+    const stack = ["Error: boom", "    at run (app.js:1:7)", "Node.js v24.1.0"];
+    expect(
+      await crashes((c) => {
+        for (const line of stack) c.record("stderr", line);
+      }),
+    ).toEqual([`web exited with code 1: Error: boom\n\n${stack.join("\n")}`]);
+  });
+
+  test("uses the last line when none names an error, and the command without a name", async () => {
+    expect(
+      await crashes((c) => c.record("stderr", "Cannot reach the database"), {
+        name: "1",
+      }),
+    ).toEqual(["node app.js exited with code 1: Cannot reach the database"]);
+    expect(await crashes(() => {})).toEqual(["web exited with code 1"]);
+  });
+
+  test("has the last lines, also those after recording stopped", async () => {
+    const [text = ""] = await crashes((c) => {
+      c.record("stdout", "server started on 8000");
+      c.observe([
+        {},
+        [[{ type: "log" }, { items: [{ body: "server started on 8000" }] }]],
+      ]);
+      for (let i = 0; i < MAX_CRASH_LINES; i++) c.record("stderr", `line ${i}`);
+    });
+    expect(text.split("\n").slice(2)).toHaveLength(MAX_CRASH_LINES);
+    expect(text).toMatch(/\nline 0\n[^]*\nline 49$/);
+  });
+
+  test.each([
+    ["an unhandled", unhandled],
+    ["a fatal", errorEnvelope({ level: "fatal", message: "x" })],
+  ])("records nothing after %s error of the SDK", async (_name, envelope) => {
+    expect(await crashes((c) => c.observe(envelope))).toEqual([]);
+  });
+
+  test("waits for an SDK error that arrives after the exit", async () => {
+    expect(
+      await crashes((c) => void setTimeout(() => c.observe(unhandled), 50)),
+    ).toEqual([]);
+  });
+
+  test("isn't kept back by a handled error, or an old unhandled one", async () => {
+    const clock = { ms: 60_000 };
+    expect(
+      await crashes(
+        (c) => {
+          c.observe(unhandled);
+          clock.ms += 10_000;
+          c.observe(errorEnvelope({ level: "error", message: "handled" }));
+        },
+        { clock },
+      ),
+    ).toEqual(["web exited with code 1"]);
+  });
+});
+
 test("normalizeForMatch removes escapes and control characters and collapses whitespace", () => {
   expect(
     normalizeForMatch(
@@ -450,7 +546,7 @@ describe("tailShowsEnvelope", () => {
     delete process.env[CAPTURING_OUTPUT_ENV];
   });
 
-  test("shows captured output only in a JSON tail outside a capturing run", () => {
+  test("shows captured output only when asked, outside a capturing run", () => {
     expect(
       tailShowsEnvelope({ sdk: { name: "sentry.javascript.node" } }, false),
     ).toBe(true);
@@ -458,6 +554,36 @@ describe("tailShowsEnvelope", () => {
     expect(tailShowsEnvelope(captured, true)).toBe(true);
     process.env[CAPTURING_OUTPUT_ENV] = "1";
     expect(tailShowsEnvelope(captured, true)).toBe(false);
+  });
+});
+
+describe("capturedLines", () => {
+  const line = (body: string, process?: string) => ({
+    body,
+    attributes: process ? { "service.name": { value: process } } : {},
+  });
+
+  test("gives one process's lines as it printed them", () => {
+    const prefixes = createProcessPrefixes(["1"]);
+    expect(
+      capturedLines(
+        { items: [line("  indented", "1"), line("", "1"), line("old run")] },
+        prefixes,
+      ),
+    ).toEqual(["  indented", "", "old run"]);
+  });
+
+  test("names the process of each line", () => {
+    const prefixes = createProcessPrefixes(["api"]);
+    const lines = capturedLines(
+      { items: [line("a", "api"), line("b", "worker"), line("c", "api")] },
+      prefixes,
+    );
+    expect(lines.map(stripAnsi)).toEqual([
+      "api | a",
+      "worker | b",
+      "api    | c",
+    ]);
   });
 });
 

@@ -6,7 +6,7 @@
 import { sentry } from "../../lib/app-identity.js";
 import { shellQuote } from "../../lib/utils.js";
 import { isTelemetryItemType, sanitize } from "../../lib/formatters/local.js";
-import { text } from "./event-summary.js";
+import { text } from "./payload-values.js";
 import { isCapturedOutput } from "./output-capture.js";
 import type { TraceLinkEnvelope } from "./trace-links.js";
 import { envelopeReceivedAt } from "./viewer-protocol.js";
@@ -65,6 +65,8 @@ export type NothingArrivedContext = {
   worker: boolean;
   /** The variable that kept the run from setting SENTRY_DSN, if any. */
   dsnBlockedBy: string | undefined;
+  /** Where the run's containers send on Linux, which a firewall can block. */
+  bridgeAddress?: string | undefined;
   /** The run's session label; the run has no session when undefined. */
   session: string | undefined;
   /** Text for a Worker, which the verify path also shows. */
@@ -132,7 +134,7 @@ function agentSteps(context: NothingArrivedContext): string[] {
   } else {
     const label = commandArg(context.session);
     steps.push(
-      `Check what arrived: ${sentry`local event list ${label} --json`}`,
+      `Check what arrived: ${sentry`local envelope list ${label} --json`}`,
     );
   }
   steps.push(`For each SDK's setup, read ${sentry`help local run`}.`);
@@ -156,7 +158,13 @@ function setupStep(context: NothingArrivedContext): string {
 
 /** The first line of {@link nothingArrivedNotice}. */
 function nothingArrivedReason(
-  { housekeeping, worker, dsnBlockedBy, workerHint }: NothingArrivedContext,
+  {
+    housekeeping,
+    worker,
+    dsnBlockedBy,
+    bridgeAddress,
+    workerHint,
+  }: NothingArrivedContext,
   lead: string,
 ): string {
   if (housekeeping.size > 0) {
@@ -165,7 +173,10 @@ function nothingArrivedReason(
   if (worker) {
     return `${lead} ${workerHint}`;
   }
-  return `${lead} Check that the app starts the Sentry SDK; a server sends nothing until it handles a request. ${dsnHint(dsnBlockedBy)}`;
+  const firewall = bridgeAddress
+    ? ` The containers send to ${bridgeAddress}, which a firewall such as ufw can block.`
+    : "";
+  return `${lead} Check that the app starts the Sentry SDK; a server sends nothing until it handles a request.${firewall} ${dsnHint(dsnBlockedBy)}`;
 }
 
 /** Why an SDK that reads only a DSN, such as Go's, may not reach Local. */

@@ -11,7 +11,7 @@ requires:
 
 Work with Sentry releases
 
-### `sentry release list [<org/project>]`
+### `sentry release list [<org/project>] [<query>]`
 
 List releases with adoption and health metrics
 
@@ -19,13 +19,14 @@ List releases with adoption and health metrics
 
 | Argument | Description |
 |----------|-------------|
-| `[<org/project>]` | &lt;org&gt;/ (all projects), &lt;org&gt;/&lt;project&gt;, or &lt;project&gt; (search) |
+| `[<org/project>]` | &lt;org&gt;/ (all projects), &lt;org&gt;/&lt;project&gt;, or &lt;name&gt; (a project, else matching versions) |
+| `[<query>]` | Part of a version, or release search syntax; searches all environments unless -e is set |
 
 **Flags:**
 - `-n, --limit <value> - Maximum number of releases to list - (default: "25")`
 - `-s, --sort <value> - Sort: date, sessions, users, crash_free_sessions (cfs), crash_free_users (cfu) - (default: "date")`
 - `-e, --environment <value>... - Filter by environment (repeatable, comma-separated)`
-- `-t, --period <value> - Health stats period (e.g., 24h, 7d, 14d, 90d) - (default: "90d")`
+- `-t, --period <value> - Health data period: 1h, 24h, 48h, 7d, 14d, 30d, or 90d - (default: "14d")`
 - `--status <value> - Filter by status: open (default) or archived - (default: "open")`
 - `-f, --fresh - Bypass cache, re-detect projects, and fetch fresh data`
 - `-c, --cursor <value> - Navigate pages: "next", "prev", "first" (or raw cursor string)`
@@ -81,6 +82,15 @@ sentry release list my-org/
 
 # List releases for one project
 sentry release list my-org/my-project
+
+# Find releases by part of their version
+sentry release list my-org/ 1.2
+
+# Find releases from a version up
+sentry release list my-org/my-project 'release.version:>=2.0.0'
+
+# Search the detected project
+sentry release list 1.2
 
 # Sort by crash-free sessions
 sentry release list --sort cfs

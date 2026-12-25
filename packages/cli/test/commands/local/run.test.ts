@@ -19,7 +19,10 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { once } from "node:events";
+import { get as httpGet, type IncomingMessage } from "node:http";
 import { dirname, join } from "node:path";
+import { text as readText } from "node:stream/consumers";
 import { run } from "@stricli/core";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -30,8 +33,9 @@ import {
   splitAppCommands,
 } from "../../../src/commands/local/run.js";
 import {
-  checkAppNames,
+  parseAppCwdFlag,
   parseAppFlag,
+  placeApps,
 } from "../../../src/commands/local/process-names.js";
 import {
   buildApp,
@@ -41,6 +45,10 @@ import {
 import { app } from "../../../src/app.js";
 import type { SentryContext } from "../../../src/context.js";
 import { openBrowser } from "../../../src/lib/browser.js";
+import { readProcessCompose } from "../../../src/commands/local/process-compose.js";
+import { detectAgent } from "../../../src/lib/detect-agent.js";
+import { prompt } from "../../../src/lib/prompt.js";
+import { canShowSelectPrompt } from "../../../src/lib/select-prompt.js";
 import { logger } from "../../../src/lib/logger.js";
 import { whichSync } from "../../../src/lib/which.js";
 import {
@@ -57,6 +65,8 @@ import { SENTRY_CONTENT_TYPE } from "../../../src/lib/formatters/local.js";
 import * as childSignals from "../../../src/lib/child-signals.js";
 // oxlint-disable-next-line sentry-cli/no-namespace-import -- needed for spyOn
 import * as windowsSpawn from "../../../src/lib/windows-spawn.js";
+// oxlint-disable-next-line sentry-cli/no-namespace-import -- needed for spyOn
+import * as appPort from "../../../src/commands/local/app-port.js";
 // oxlint-disable-next-line sentry-cli/no-namespace-import -- needed for spyOn
 import * as daemon from "../../../src/commands/local/daemon.js";
 import { createLocalControlPlane } from "../../../src/commands/local/control-plane.js";
@@ -114,6 +124,15 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
+vi.mock("../../../src/lib/prompt.js", () => ({ prompt: vi.fn() }));
+vi.mock("../../../src/lib/select-prompt.js", () => ({
+  canShowSelectPrompt: vi.fn(() => false),
+}));
+vi.mock("../../../src/lib/detect-agent.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../../src/lib/detect-agent.js")>();
+  return { ...actual, detectAgent: vi.fn(actual.detectAgent) };
+});
 vi.mock("../../../src/lib/browser.js", () => ({
   openBrowser: vi.fn().mockResolvedValue(true),
 }));
@@ -305,6 +324,107 @@ describe("sentry local run", () => {
     } catch (err) {
       expect(err).toBeInstanceOf(ValidationError);
     }
+  });
+
+  test("suggests the apps in the project's folders, and starts none", async () => {
+    const func = (await runCommand.loader()) as unknown as RunFunc;
+    await mkdir(join(tmpDir, "web"));
+    await writeFile(
+      join(tmpDir, "web", "package.json"),
+      JSON.stringify({ scripts: { dev: "touch started" } }),
+    );
+    const flags = { port: 0, host: "localhost", verify: false, timeout: 0 };
+    await expect(func.call(makeContext(tmpDir), flags)).rejects.toThrow(
+      "sentry local run --app web='npm run dev'",
+    );
+    expect(existsSync(join(tmpDir, "web", "started"))).toBe(false);
+
+    await writeFile(
+      join(tmpDir, "compose.yaml"),
+      "services: { db: { image: postgres }, cache: { image: redis } }",
+    );
+    const error: unknown = await func
+      .call(makeContext(tmpDir), flags)
+      .catch((reason: unknown) => reason);
+    expect(String(error)).toContain("ready-made images: db, cache.");
+    expect(String(error)).toContain("  docker compose up -d\n");
+    expect(String(error)).toContain("--app web=");
+  });
+
+  describe("the offer of a process-compose file", () => {
+    const flags = { port: 0, host: "localhost", verify: false, timeout: 0 };
+    const file = () => join(tmpDir, "process-compose.yaml");
+
+    beforeEach(async () => {
+      vi.stubEnv("CI", "");
+      vi.mocked(detectAgent).mockReturnValue(undefined);
+      vi.mocked(canShowSelectPrompt).mockReturnValue(true);
+      vi.mocked(prompt).mockReset();
+      for (const name of ["api", "web"]) {
+        // oxlint-disable-next-line no-await-in-loop -- two small folders
+        await mkdir(join(tmpDir, name));
+        // oxlint-disable-next-line no-await-in-loop -- two small folders
+        await writeFile(
+          join(tmpDir, name, "package.json"),
+          JSON.stringify({ scripts: { dev: "touch started" } }),
+        );
+      }
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.mocked(detectAgent).mockReset();
+      vi.mocked(canShowSelectPrompt).mockReset();
+    });
+
+    const run = async () => {
+      const func = (await runCommand.loader()) as unknown as RunFunc;
+      await func.call(makeContext(tmpDir), flags);
+    };
+
+    test("writes it after a yes, and starts nothing", async () => {
+      // The type of the last overload, a text prompt.
+      vi.mocked(prompt).mockResolvedValue(true as never);
+      await run();
+      expect(prompt).toHaveBeenCalledWith(
+        "Write this to process-compose.yaml?",
+        { type: "confirm", initial: false },
+      );
+      expect((await readProcessCompose(tmpDir, {}))?.processes).toMatchObject([
+        { name: "api", command: "npm run dev", cwd: join(tmpDir, "api") },
+        { name: "web", command: "npm run dev", cwd: join(tmpDir, "web") },
+      ]);
+      expect(existsSync(join(tmpDir, "web", "started"))).toBe(false);
+    });
+
+    test.each([false, Symbol("clack:cancel")])(
+      "writes nothing after %s",
+      async (answer) => {
+        vi.mocked(prompt).mockResolvedValue(answer as never);
+        await expect(run()).rejects.toThrow("--app api=");
+        expect(existsSync(file())).toBe(false);
+      },
+    );
+
+    test.each([
+      [
+        "without a terminal",
+        () => vi.mocked(canShowSelectPrompt).mockReturnValue(false),
+      ],
+      ["in CI", () => vi.stubEnv("CI", "true")],
+      [
+        "for an agent",
+        () => vi.mocked(detectAgent).mockReturnValue({ name: "claude" }),
+      ],
+      [
+        "next to an override file",
+        () => writeFile(join(tmpDir, "process-compose.override.yml"), ""),
+      ],
+      ["for one app", () => rm(join(tmpDir, "api"), { recursive: true })],
+    ])("doesn't ask %s", async (_, prepare) => {
+      await prepare();
+      await expect(run()).rejects.toThrow("--app web=");
+      expect(prompt).not.toHaveBeenCalled();
+    });
   });
 
   test("auto-detects dev command from package.json", async () => {
@@ -675,6 +795,30 @@ describe("sentry local run", () => {
         expect(create.mock.calls[0]?.[0].port).toBe(port);
       },
     );
+
+    test("sends its events to a server that already runs on the port too", async () => {
+      const probe = vi
+        .spyOn(serverModule, "probeLocalHealth")
+        .mockResolvedValue("receiver");
+      const start = vi.spyOn(appPort, "startAppPort");
+      try {
+        const { info, result } = await runInSession(
+          [process.execPath, "-e", ""],
+          false,
+          { session: undefined },
+        );
+        await result;
+        const other = `http://127.0.0.1:${DEFAULT_PORT}`;
+        const messages = info.mock.calls.map((c) => String(c[0]));
+        expect(messages).toContainEqual(expect.stringContaining(other));
+        // The session, then the copy.
+        expect(start.mock.calls[0]?.[0]).toContain(base);
+        expect(start.mock.calls[0]?.[2]?.copyTo).toBe(`${other}/stream`);
+      } finally {
+        probe.mockRestore();
+        start.mockRestore();
+      }
+    });
 
     test("points both variables at the app's own port", async () => {
       const { result } = await runInSession([await fakeProgram("server")]);
@@ -1146,6 +1290,20 @@ processes:
           "Process exited before a trace linked two services: no spans arrived in session web",
         );
       });
+
+      test("names the session that several apps got without --session", async () => {
+        streamEnvelopes([]);
+        const { result } = await runInSession([], false, {
+          verify: true,
+          session: undefined,
+          app: ["web", "api"].map((name) =>
+            parseAppFlag(`${name}="${process.execPath}" -e ""`),
+          ),
+        });
+        await expect(result).rejects.toThrow(
+          "no spans arrived in session web. Turn on tracing in each service, run any others with --session web, and",
+        );
+      });
     });
 
     test("discards the empty session when the app cannot start", async () => {
@@ -1158,6 +1316,52 @@ processes:
       });
     });
   });
+
+  test("--verify visits the page an app prints, so it sends something", async () => {
+    const app = `
+      const http = require("node:http");
+      const server = http.createServer(async (request, response) => {
+        const body = '{}\\n{"type":"event"}\\n{"message":"hi"}';
+        const headers = { "content-type": "application/x-sentry-envelope" };
+        await fetch(process.env.SENTRY_SPOTLIGHT, { method: "POST", headers, body });
+        response.end();
+      });
+      server.listen(0, "127.0.0.1", () =>
+        console.log("On http://127.0.0.1:" + server.address().port));
+    `;
+    const info = vi.spyOn(logger, "info").mockImplementation(() => {});
+    // The preload rejects a real fetch.
+    const fetched = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (url) => {
+        const [response] = (await once(httpGet(url as URL), "response")) as [
+          IncomingMessage,
+        ];
+        return new Response(await readText(response));
+      });
+    try {
+      const func = (await runCommand.loader()) as unknown as RunFunc;
+      await func.call(
+        makeContext(),
+        {
+          port: 0,
+          host: "127.0.0.1",
+          verify: true,
+          timeout: 20,
+          "capture-output": true,
+        },
+        process.execPath,
+        "-e",
+        app,
+      );
+      const messages = info.mock.calls.map(String).join("\n");
+      expect(messages).toMatch(/Requesting http:.*so your app sends something/);
+      expect(messages).toContain("Setup verified");
+    } finally {
+      fetched.mockRestore();
+      info.mockRestore();
+    }
+  }, 30_000);
 
   test("prints the Worker setup hint in --verify mode too", async () => {
     await writeFile(join(tmpDir, "wrangler.jsonc"), "{}");
@@ -1256,11 +1460,12 @@ processes:
         script,
         `const fs = require("node:fs");
 let n = 0;
-fs.writeFileSync(${JSON.stringify(count)}, "0");
 process.on("SIGINT", () => {
   fs.writeFileSync(${JSON.stringify(count)}, String(++n));
   if (n === 1) setTimeout(() => process.exit(0), 500);
 });
+// Last, as it tells the test that a signal can come.
+fs.writeFileSync(${JSON.stringify(count)}, "0");
 setInterval(() => {}, 1000);
 `,
       );
@@ -2398,7 +2603,13 @@ setTimeout(() => {}, 3000);
       const count = 25_000;
       const lines = await recordedLines({
         chatty: [flood("chatty", count, 0), print("chatty tail", 1)],
-        quiet: [print("quiet start", 0), print("quiet tail", 1500)],
+        quiet: [
+          print("quiet start", 0),
+          print("quiet tail", 1500),
+          // Keeps it up longer than the chatty app, as the first exit ends the
+          // run. A busy machine can need more than its usual 3 seconds.
+          print("never printed", 50_000),
+        ],
       });
       const linesOf = (app: string, prefix = "") =>
         lines
@@ -3402,17 +3613,98 @@ describe("--app", () => {
     ["web="],
     ["=npm run dev"],
     ["my app=npm start"],
+    ["web@api=npm start"],
   ])("refuses %j, which has no name or no command", (value) => {
     expect(() => parseAppFlag(value)).toThrow("Write --app as name=command");
   });
 
+  test("runs an app in its --app-cwd, or else in the folder with its name", async () => {
+    await mkdir(join(tmpDir, "web"));
+    await mkdir(join(tmpDir, "services", "api"), { recursive: true });
+    await writeFile(join(tmpDir, "docs"), "a file");
+    const apps = ["web", "api", "docs", "jobs"].map((name) =>
+      parseAppFlag(`${name}=npm run dev`),
+    );
+    const folders = (...values: string[]) =>
+      placeApps(apps, values.map(parseAppCwdFlag), tmpDir).map(
+        ({ cwd }) => cwd,
+      );
+    expect(folders("api=services/api")).toEqual([
+      join(tmpDir, "web"),
+      join(tmpDir, "services", "api"),
+      tmpDir,
+      tmpDir,
+    ]);
+    expect(folders("web=.")[0]).toBe(tmpDir);
+  });
+
+  test("runs an app in the run's own directory with @root or that directory's name", async () => {
+    const cwd = join(tmpDir, "my.site");
+    await mkdir(join(cwd, "web"), { recursive: true });
+    await mkdir(join(cwd, "my-site"));
+    const place = (...names: string[]) =>
+      placeApps(
+        names.map((name) => parseAppFlag(`${name}=npm run dev`)),
+        [],
+        cwd,
+      ).map((app) => [app.name, app.cwd]);
+    expect(place("web@root", "@root")).toEqual([
+      ["web", cwd],
+      ["my-site", cwd],
+    ]);
+    expect(place("web", "my-site")).toEqual([
+      ["web", join(cwd, "web")],
+      ["my-site", cwd],
+    ]);
+    expect(() => place("@root", "my-site")).toThrow(
+      'Two --app commands are named "my-site"',
+    );
+    expect(() =>
+      placeApps(
+        [parseAppFlag("web@root=npm run dev")],
+        [parseAppCwdFlag("web=web")],
+        cwd,
+      ),
+    ).toThrow('"web" has two folders');
+  });
+
+  test.each([
+    [["services/api"], "Write --app-cwd as name=folder"],
+    [["api="], "Write --app-cwd as name=folder"],
+    [["ap=."], 'names "ap", but no --app has that name'],
+    [["api=.", "api=."], '"api" has two folders'],
+    [["api=missing"], "is not a directory"],
+  ])("refuses --app-cwd %j", (values, message) => {
+    expect(() =>
+      placeApps(
+        [parseAppFlag("api=npm run dev")],
+        values.map(parseAppCwdFlag),
+        tmpDir,
+      ),
+    ).toThrow(message);
+  });
+
   test("refuses two apps with one name", () => {
     expect(() =>
-      checkAppNames([
-        parseAppFlag("web=npm run dev"),
-        parseAppFlag("web=npm start"),
-      ]),
+      placeApps(
+        [parseAppFlag("web=npm run dev"), parseAppFlag("web=npm start")],
+        [],
+        tmpDir,
+      ),
     ).toThrow('Two --app commands are named "web"');
+  });
+
+  test("refuses --app-cwd without --app", async () => {
+    const func = (await runCommand.loader()) as unknown as RunFunc;
+    const flags = { port: 0, host: "127.0.0.1", verify: false, timeout: 0 };
+    await expect(
+      func.call(
+        makeContext(),
+        { ...flags, "app-cwd": [parseAppCwdFlag("web=.")] },
+        "--",
+        "npm start",
+      ),
+    ).rejects.toThrow("no --app has that name");
   });
 
   test("refuses commands after -- as well", async () => {
@@ -3810,7 +4102,7 @@ describe("sentry local run messages", () => {
       expect(Number(receiver.port)).not.toBe(DEFAULT_PORT);
       expect(Number(receiver.port)).toBeGreaterThan(0);
       expect(info).toHaveBeenCalledWith(
-        `Port ${DEFAULT_PORT} is held by the Local daemon, so this run listens on port ${receiver.port} instead. SDKs that hard-code ${DEFAULT_PORT} won't reach it; make sure they read SENTRY_SPOTLIGHT. Add --session <name> to capture into the daemon instead.`,
+        `Port ${DEFAULT_PORT} is held by the Local daemon, so this run listens on port ${receiver.port} instead. SDKs that hard-code ${DEFAULT_PORT} won't reach it; make sure they read SENTRY_SPOTLIGHT.`,
       );
     } finally {
       info.mockRestore();

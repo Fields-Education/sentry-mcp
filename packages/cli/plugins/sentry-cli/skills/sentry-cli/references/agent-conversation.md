@@ -88,6 +88,9 @@ sentry agent-conversation list -q "conversation.toolCalls:>2"
 # Find conversations that used a tool
 sentry agent-conversation list -q "gen_ai.tool.name:search_issues"
 
+# Only show conversations from production
+sentry agent-conversation list -q "environment:production"
+
 # Paginate through project results
 sentry agent-conversation list my-org/my-project -c next
 ```

@@ -27,6 +27,8 @@ import {
   validateAllowedOriginsScope,
   warnAllowedOriginsIgnored,
 } from "./allowed-origins.js";
+import { crashSummary } from "./crash-error.js";
+
 /**
  * sentry local serve
  *
@@ -104,7 +106,12 @@ import {
   validateMaxEnvelopes,
 } from "./retention-buffer.js";
 import { LOCAL_RETENTION_EVENT } from "./retention-limits.js";
-import { tailShowsContainer, tailShowsEnvelope } from "./output-capture.js";
+import {
+  capturedLines,
+  isCapturedOutput,
+  tailShowsContainer,
+  tailShowsEnvelope,
+} from "./output-capture.js";
 import { findProcessCompose } from "./process-compose.js";
 import type { TraceLinkEnvelope } from "./trace-links.js";
 import { createRecordStream } from "../../lib/record-stream.js";
@@ -213,7 +220,7 @@ export function parseFormat(value: string): FormatValue {
  * Parse and validate a `--filter` value.
  * Accepts the canonical names: error, transaction, logger.
  */
-export function parseFilter(value: string): FilterValue {
+function parseFilter(value: string): FilterValue {
   const lower = value.toLowerCase();
   if (!FILTER_VALUES.includes(lower as FilterValue)) {
     throw new ValidationError(
@@ -295,19 +302,6 @@ export function parsePort(value: string): number {
 }
 
 export { isLoopbackHost } from "./loopback.js";
-
-/**
- * Read Spotlight's `__spotlight_envelope_id` envelope header as a string.
- * Spotlight stores a `uuidv7` UUID object there, which renders through its
- * own `toString()`.
- */
-export function spotlightEnvelopeId(header: Record<string, unknown>): string {
-  const id = header["__spotlight_envelope_id"] as
-    | { toString(): string }
-    | null
-    | undefined;
-  return id == null ? "" : id.toString();
-}
 
 type LocalReceiverOptions = {
   /**
@@ -1001,6 +995,16 @@ const SSE_INITIAL_RETRY_MS = 1000;
 /** Maximum delay between SSE reconnection attempts. */
 const SSE_MAX_RETRY_MS = 30_000;
 
+/** How `local tail` reads a session, unlike a tail that captures into it. */
+type SessionReader = {
+  /** Takes each human line; without a reader they go to stderr. */
+  onLine: (line: string) => void;
+  /** What to show before a line the app printed, given its process name. */
+  outputPrefix: (process: string) => string;
+  /** Stop after the envelopes the session holds, also when it's open. */
+  once: boolean;
+};
+
 /** Options for consuming an SSE stream. */
 export type ConsumeSSEOptions = {
   url: string;
@@ -1017,6 +1021,8 @@ export type ConsumeSSEOptions = {
   onEnvelope?: ((envelope: TraceLinkEnvelope) => void) | undefined;
   /** Called with each command the daemon sends the run that holds a lease. */
   onProcessCommand?: ((command: LocalProcessCommand) => void) | undefined;
+  /** Set to show what the app printed, too, and maybe stop after the replay. */
+  reader?: SessionReader | undefined;
 };
 
 /** Check whether an error is an abort signal. */
@@ -1123,6 +1129,7 @@ async function consumeSSEWithWarning(
     showAttributes = false,
     onEnvelope,
     onProcessCommand,
+    reader,
   } = opts;
   let lastEventId: string | undefined;
   let retries = 0;
@@ -1145,6 +1152,7 @@ async function consumeSSEWithWarning(
       replays,
       onEnvelope,
       onProcessCommand,
+      reader,
       lastEventId,
       onId: (id) => {
         lastEventId = id;
@@ -1161,7 +1169,9 @@ async function consumeSSEWithWarning(
     // while the app sends telemetry nowhere.
     if (hasConnectedBefore && result === "session-gone") {
       logger.warn(
-        "The Local daemon stopped or restarted, so this session is no longer capturing telemetry. Restart this command to capture into a new session.",
+        reader
+          ? "The Local daemon stopped or restarted, so this session is gone."
+          : "The Local daemon stopped or restarted, so this session is no longer capturing telemetry. Restart this command to capture into a new session.",
       );
       return;
     }
@@ -1257,6 +1267,7 @@ type ConsumeSSEOnceOptions = {
   replays: ReplayTracker;
   onEnvelope: ConsumeSSEOptions["onEnvelope"];
   onProcessCommand: ConsumeSSEOptions["onProcessCommand"];
+  reader: ConsumeSSEOptions["reader"];
   lastEventId: string | undefined;
   onId: (id: string) => void;
   /** Called when the receiver rejects an envelope as too large. */
@@ -1286,6 +1297,7 @@ async function consumeSSEOnce(
     replays,
     onEnvelope,
     onProcessCommand,
+    reader,
     lastEventId,
     onId,
     onOversized,
@@ -1323,6 +1335,11 @@ async function consumeSSEOnce(
       onId(id);
     }
     if (type === LOCAL_SESSION_EVENT) {
+      // The first one ends the replay, also on an open session.
+      if (reader?.once) {
+        retained = true;
+        return;
+      }
       try {
         const event: unknown = JSON.parse(data);
         if (
@@ -1348,7 +1365,12 @@ async function consumeSSEOnce(
         processSSEEvent(
           data,
           activeFilters,
-          { useJson, onRecord },
+          {
+            useJson,
+            onRecord,
+            onLine: reader?.onLine,
+            outputPrefix: reader?.outputPrefix,
+          },
           showAttributes,
           replays,
         );
@@ -1422,14 +1444,14 @@ function processSSEEvent(
   showAttributes: boolean,
   replays: ReplayTracker,
 ): void {
-  const { useJson } = output;
+  const { useJson, outputPrefix } = output;
   try {
     const envelope = JSON.parse(data) as [
       Record<string, unknown>,
       [{ type?: string }, unknown][],
     ];
     const [header, items] = envelope;
-    if (!tailShowsEnvelope(header, useJson)) {
+    if (!tailShowsEnvelope(header, useJson || outputPrefix !== undefined)) {
       return;
     }
     for (const [itemHeader, itemPayload] of items) {
@@ -1445,13 +1467,15 @@ function processSSEEvent(
             showAttributes,
             itemHeader,
           )
-        : formatItem(
-            itemHeader.type,
-            payload,
-            header,
-            itemHeader.type ?? "envelope",
-            { showAttributes, replays },
-          );
+        : outputPrefix && isCapturedOutput(header) && itemHeader.type === "log"
+          ? capturedLines(payload, outputPrefix)
+          : formatItem(
+              itemHeader.type,
+              isCapturedOutput(header) ? crashSummary(payload) : payload,
+              header,
+              itemHeader.type ?? "envelope",
+              { showAttributes, replays },
+            );
       for (const line of lines) {
         writeTailLine(line, output);
       }
@@ -1468,21 +1492,25 @@ export type JsonOutput = {
   readonly useJson: boolean;
   /** Takes each JSON record, for the command to yield. */
   readonly onRecord?: ((record: LocalObservation) => void) | undefined;
+  /** Takes each human line instead of stderr. */
+  readonly onLine?: ((line: string) => void) | undefined;
+  /** Set to show the lines the app printed, each after this for its process. */
+  readonly outputPrefix?: ((process: string) => string) | undefined;
 };
 
 /**
- * Write a human tail line to stderr, or hand a JSON record to `onRecord`.
+ * Write a human tail line to `onLine` or stderr, or hand a JSON record to `onRecord`.
  * The JSON formatters serialize and sanitize each record, so parsing the
  * line back gives exactly the versioned record `-F json` always wrote.
  */
 export function writeTailLine(
   line: string,
-  { useJson, onRecord }: JsonOutput,
+  { useJson, onRecord, onLine = printLine }: JsonOutput,
 ): void {
   if (useJson) {
     onRecord?.(JSON.parse(line) as LocalObservation);
   } else {
-    printLine(line);
+    onLine(line);
   }
 }
 
@@ -1509,15 +1537,34 @@ export const LOCAL_FORMAT_FLAG = {
   hidden: true,
 } as const;
 
+/** `--filter`, shared by the commands that tail. */
+export const LOCAL_FILTER_FLAG = {
+  kind: "parsed",
+  parse: choiceParser(FILTER_VALUES, parseFilter),
+  brief:
+    "Only show items of this type (repeatable: error, transaction, log, ai)",
+  variadic: true,
+  optional: true,
+} as const;
+
+/** `--attributes`, shared by the commands that tail. */
+export const LOCAL_ATTRIBUTES_FLAG = {
+  kind: "boolean",
+  brief:
+    "Also show SDK attributes, under each transaction, span and log or in JSON",
+  default: false,
+} as const;
+
 export const serverCommand = buildCommand({
   docs: {
     brief: "Start the local dev server and tail events",
     fullDescription:
       "Start a local development server that captures envelopes from\n" +
       "Sentry SDKs in your dev stack and tails them to the terminal.\n\n" +
-      "If a server is already listening on the port, the command connects\n" +
-      "as an SSE consumer and tails events from it. Otherwise it starts\n" +
-      "its own server. Use --open to launch the Sentry Local UI.\n\n" +
+      "Events stay in a session for three hours after it stops. With --port,\n" +
+      "--host 0.0.0.0 or --allowed-origin, it starts its own server instead,\n" +
+      "or connects to the one on that port, and keeps nothing.\n" +
+      "Use --open to launch the Sentry Local UI.\n\n" +
       "A bare `sentry local` runs the project's dev command instead, as\n" +
       "`sentry local run` does, when it detects one. --quiet always serves.\n\n" +
       "Use --json to stream versioned JSON records to stdout for scripts\n" +
@@ -1530,8 +1577,7 @@ export const serverCommand = buildCommand({
       },
       { description: "Use a custom port", run: "local serve --port 9000" },
       {
-        description:
-          "Receive into a daemon session that outlives this terminal",
+        description: "Receive into a session with a name of its own",
         run: "local serve --session worker",
       },
       {
@@ -1580,21 +1626,9 @@ export const serverCommand = buildCommand({
         brief: "Suppress per-envelope tail output",
         default: false,
       },
-      filter: {
-        kind: "parsed",
-        parse: choiceParser(FILTER_VALUES, parseFilter),
-        brief:
-          "Only show items of this type (repeatable: error, transaction, log, ai)",
-        variadic: true,
-        optional: true,
-      },
+      filter: LOCAL_FILTER_FLAG,
       format: LOCAL_FORMAT_FLAG,
-      attributes: {
-        kind: "boolean",
-        brief:
-          "Also show SDK attributes, under each transaction, span and log or in JSON",
-        default: false,
-      },
+      attributes: LOCAL_ATTRIBUTES_FLAG,
       open: {
         kind: "boolean",
         brief: "Open Sentry Local UI in the browser",
@@ -1605,7 +1639,8 @@ export const serverCommand = buildCommand({
       session: {
         kind: "parsed",
         parse: parseSessionName,
-        brief: "Create a daemon-owned telemetry session with this name",
+        brief:
+          "Capture into the open session with this name, or create one (default: the directory name)",
         optional: true,
       },
     },
@@ -1641,35 +1676,45 @@ export const serverCommand = buildCommand({
     const port = flags.port ?? DEFAULT_PORT;
     const url = formatLocalServerUrl(flags.host, port);
 
-    if (flags.session) {
-      const {
-        createLocalDaemonSession,
-        leasedStreamUrl,
-        releaseLocalDaemonSession,
-        warnMaxEnvelopesIgnoredOnJoin,
-      } = await import("./daemon.js");
-      // Like `local run --session`, join the open session with this name and
-      // hold a lease, so serve never closes a session a run still uses.
-      const session = await createLocalDaemonSession({
-        maxEnvelopes: flags["max-envelopes"],
-        cwd: this.cwd,
-        host: flags.host,
-        label: flags.session,
-        port: flags.port,
-        reuse: true,
-      });
+    // Join the open session with this name and hold a lease, so serve never
+    // closes a session a run still uses.
+    const { joinCommandSession } = await import("./command-session.js");
+    const { listenOtlpPort, OTLP_HTTP_PORT, sessionOtlpReceiver } =
+      await import("./otlp-port.js");
+    const session = await joinCommandSession(flags, this.cwd);
+    if (session) {
+      const { leasedStreamUrl, releaseLocalDaemonSession } =
+        await import("./daemon.js");
+      const { origin } = new URL(session.streamUrl);
+      const controller = new AbortController();
+      const otlpUrl = await listenOtlpPort(
+        sessionOtlpReceiver(session.ingestUrl),
+        controller.signal,
+        flags.host,
+      );
       logger.info(
         session.reused
           ? `Joining open session ${bold(session.label)}`
           : "Sentry Local telemetry session",
       );
-      warnMaxEnvelopesIgnoredOnJoin(session, flags["max-envelopes"]);
       printLocalViewerHint(session.streamUrl, useJson);
       logger.info(`  Session: ${bold(session.id)} (${session.label})`);
+      // The daemon's own address outlives this session, so it can stay in an
+      // app's config.
+      logger.info(
+        `  Ingest: ${bold(`${origin}/stream`)} (goes to the newest open session)`,
+      );
+      logger.info(
+        otlpUrl
+          ? `  OTLP:   ${bold(otlpUrl)} (HTTP)`
+          : `  OTLP:   ${bold(`${origin}/stream`)} (HTTP; port ${OTLP_HTTP_PORT} is not available)`,
+      );
+      logger.info(
+        `  Set ${bold("SENTRY_SPOTLIGHT")}=${origin}/stream in your app`,
+      );
       logger.info("Press Ctrl-C to stop.");
       await openLocalUiIfRequested(flags.open, session.streamUrl);
 
-      const controller = new AbortController();
       const stop = () => controller.abort();
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
@@ -1681,7 +1726,7 @@ export const serverCommand = buildCommand({
             showAttributes: flags.attributes,
             signal: controller.signal,
             streamUrl: leasedStreamUrl(session),
-            url: new URL(session.streamUrl).origin,
+            url: origin,
             useJson,
             onRecord: records.push,
           }),
@@ -1689,6 +1734,7 @@ export const serverCommand = buildCommand({
       } finally {
         process.removeListener("SIGINT", stop);
         process.removeListener("SIGTERM", stop);
+        controller.abort();
         await releaseLocalDaemonSession(session);
       }
       return;
@@ -1774,8 +1820,9 @@ export const serverCommand = buildCommand({
     });
 
     const { server, port: boundPort } = await tryListen(app, port, flags.host);
-    const { listenOtlpPort, OTLP_HTTP_PORT } = await import("./otlp-port.js");
-    const otlpUrl = await listenOtlpPort(app, server, flags.host);
+    const closed = new AbortController();
+    server.once("close", () => closed.abort());
+    const otlpUrl = await listenOtlpPort(app, closed.signal, flags.host);
 
     const listenUrl = formatLocalServerUrl(flags.host, boundPort);
     logger.info("Sentry Local Dev Server");
